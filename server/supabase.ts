@@ -77,6 +77,56 @@ export async function insertScanImage(
   }
 }
 
+type ScanImageOwnershipClient = {
+  from(table: "device_scan_images"): {
+    select(columns: "id"): {
+      eq(
+        column: "device_id",
+        value: string,
+      ): {
+        eq(
+          column: "public_url",
+          value: string,
+        ): {
+          maybeSingle(): PromiseLike<{
+            data: unknown;
+            error: { message: string } | null;
+          }>;
+        };
+      };
+    };
+  };
+};
+
+/**
+ * Returns whether a public scan-image URL belongs to an installation. This is
+ * deliberately an exact, two-column match and fails closed so callers never
+ * send another installation's public photo to a paid provider.
+ */
+export async function deviceOwnsScanImage(
+  deviceId: string,
+  publicUrl: string,
+  client: ScanImageOwnershipClient | null = supabase as unknown as ScanImageOwnershipClient | null,
+): Promise<boolean> {
+  if (!deviceId || !publicUrl || !client) return false;
+  try {
+    const { data, error } = await client
+      .from("device_scan_images")
+      .select("id")
+      .eq("device_id", deviceId)
+      .eq("public_url", publicUrl)
+      .maybeSingle();
+    if (error) {
+      console.error("Supabase deviceOwnsScanImage error:", error.message);
+      return false;
+    }
+    return !!data;
+  } catch (err: any) {
+    console.error("deviceOwnsScanImage error:", err?.message);
+    return false;
+  }
+}
+
 export async function pruneDeviceScanImages(deviceId: string): Promise<void> {
   if (!supabase) return;
   try {
@@ -109,10 +159,10 @@ export async function pruneDeviceScanImages(deviceId: string): Promise<void> {
     //    keeps query size bounded by inventory row count instead of
     //    candidate URL string length, which avoids PostgREST URL-size limits
     //    for power users with long histories.
-    const { data: invRows, error: invErr } = await supabase
-      .from("inventory_items")
-      .select("image_url")
-      .eq("device_id", deviceId);
+    const { data: invRows, error: invErr } = await scopeInventoryQuery(
+      supabase.from("inventory_items").select("image_url"),
+      deviceId,
+    );
     if (invErr) {
       console.error("Supabase pruneDeviceScanImages inv lookup error:", invErr.message);
       return;
@@ -232,7 +282,10 @@ export function logEbaySearchEvent(
     const truncatedReason = errorReason ? errorReason.slice(0, 500) : null;
 
     const insertWithoutReason = () =>
-      sb.from("ebay_search_events").insert(baseRow).then(({ error }) => {
+      sb
+        .from("ebay_search_events")
+        .insert(baseRow)
+        .then(({ error }) => {
         if (error) {
           console.error("Supabase ebay_search_events error:", error.message);
         }
@@ -376,17 +429,99 @@ export interface InventoryRow {
   updated_at: string;
 }
 
+export type InventoryOwnerFilter = Readonly<{
+  column: "device_id" | "id";
+  value: string;
+}>;
+
+/**
+ * The canonical ownership predicate for inventory queries. Keeping this in one
+ * helper makes it difficult for a retry/mutation path to accidentally address
+ * an item globally by its client-generated id.
+ */
+export function inventoryOwnerFilters(
+  deviceId: string,
+  itemId?: string,
+): InventoryOwnerFilter[] {
+  const filters: InventoryOwnerFilter[] = [
+    { column: "device_id", value: deviceId },
+  ];
+  if (itemId !== undefined) {
+    filters.push({ column: "id", value: itemId });
+  }
+  return filters;
+}
+
+type InventoryEqualityQuery = {
+  eq(column: string, value: string): unknown;
+};
+
+function scopeInventoryQuery<T>(
+  query: T,
+  deviceId: string,
+  itemId?: string,
+): T {
+  let scoped: unknown = query;
+  for (const filter of inventoryOwnerFilters(deviceId, itemId)) {
+    scoped = (scoped as InventoryEqualityQuery).eq(filter.column, filter.value);
+  }
+  return scoped as T;
+}
+
+export interface InventoryCreatePayload {
+  id: string;
+  productName: string;
+  imageUrl?: string | null;
+  purchasePrice: number;
+  purchasedAt?: string;
+  notes?: string | null;
+  soldPrice?: number | null;
+  soldAt?: string | null;
+  sourceScanId?: string | null;
+}
+
+/**
+ * Produces separate insert and retry-update rows. Ownership is present only
+ * on insert: a conflict retry may update an already-owned row, but can never
+ * rewrite device_id.
+ */
+export function inventoryCreateFields(
+  deviceId: string,
+  payload: InventoryCreatePayload,
+  now: string,
+) {
+  const updateFields = {
+    product_name: payload.productName,
+    image_url: payload.imageUrl ?? null,
+    purchase_price: payload.purchasePrice,
+    purchased_at: payload.purchasedAt ?? now,
+    notes: payload.notes ?? null,
+    sold_price: payload.soldPrice ?? null,
+    sold_at: payload.soldAt ?? null,
+    source_scan_id: payload.sourceScanId ?? null,
+    updated_at: now,
+  };
+  return {
+    updateFields,
+    insertFields: {
+      id: payload.id,
+      device_id: deviceId,
+      ...updateFields,
+      created_at: now,
+    },
+  };
+}
+
 export async function listInventory(deviceId: string): Promise<InventoryRow[]> {
   // THROWS on Supabase / transport failure so the route handler can surface a
   // proper 5xx and the client can distinguish "fetch failed" from "user has
   // zero items". Returning [] on error here previously caused the client to
   // silently wipe a user's on-screen inventory whenever Supabase had a hiccup.
   if (!supabase) throw new Error("Supabase client not configured");
-  const { data, error } = await supabase
-    .from("inventory_items")
-    .select("*")
-    .eq("device_id", deviceId)
-    .order("purchased_at", { ascending: false });
+  const { data, error } = await scopeInventoryQuery(
+    supabase.from("inventory_items").select("*"),
+    deviceId,
+  ).order("purchased_at", { ascending: false });
   if (error) {
     console.error("Supabase listInventory error:", error.message);
     throw new Error(error.message);
@@ -396,17 +531,7 @@ export async function listInventory(deviceId: string): Promise<InventoryRow[]> {
 
 export async function createInventoryItem(
   deviceId: string,
-  payload: {
-    id: string;
-    productName: string;
-    imageUrl?: string | null;
-    purchasePrice: number;
-    purchasedAt?: string;
-    notes?: string | null;
-    soldPrice?: number | null;
-    soldAt?: string | null;
-    sourceScanId?: string | null;
-  }
+  payload: InventoryCreatePayload,
 ): Promise<InventoryRow | null> {
   if (!supabase) return null;
   try {
@@ -418,19 +543,11 @@ export async function createInventoryItem(
     // that omits `created_at`. This avoids the SELECT-then-upsert TOCTOU
     // race where two parallel callers can both observe "doesn't exist" and
     // both write `created_at`.
-    const updateFields = {
-      device_id: deviceId,
-      product_name: payload.productName,
-      image_url: payload.imageUrl ?? null,
-      purchase_price: payload.purchasePrice,
-      purchased_at: payload.purchasedAt ?? now,
-      notes: payload.notes ?? null,
-      sold_price: payload.soldPrice ?? null,
-      sold_at: payload.soldAt ?? null,
-      source_scan_id: payload.sourceScanId ?? null,
-      updated_at: now,
-    };
-    const insertFields = { id: payload.id, ...updateFields, created_at: now };
+    const { insertFields, updateFields } = inventoryCreateFields(
+      deviceId,
+      payload,
+      now,
+    );
 
     const { data: inserted, error: insertErr } = await supabase
       .from("inventory_items")
@@ -445,10 +562,11 @@ export async function createInventoryItem(
       console.error("Supabase createInventoryItem insert error:", insertErr.message);
       return null;
     }
-    const { data: updated, error: updErr } = await supabase
-      .from("inventory_items")
-      .update(updateFields)
-      .eq("id", payload.id)
+    const { data: updated, error: updErr } = await scopeInventoryQuery(
+      supabase.from("inventory_items").update(updateFields),
+      deviceId,
+      payload.id,
+    )
       .select()
       .maybeSingle();
     if (updErr) {
@@ -484,11 +602,11 @@ export async function updateInventoryItemRow(
     if (updates.soldPrice !== undefined) patch.sold_price = updates.soldPrice;
     if (updates.soldAt !== undefined) patch.sold_at = updates.soldAt;
 
-    const { data, error } = await supabase
-      .from("inventory_items")
-      .update(patch)
-      .eq("device_id", deviceId)
-      .eq("id", itemId)
+    const { data, error } = await scopeInventoryQuery(
+      supabase.from("inventory_items").update(patch),
+      deviceId,
+      itemId,
+    )
       .select()
       .maybeSingle();
     if (error) {
@@ -509,11 +627,11 @@ export async function updateInventoryItemRow(
 export async function deleteInventoryItem(deviceId: string, itemId: string): Promise<boolean> {
   if (!supabase) return false;
   try {
-    const { error } = await supabase
-      .from("inventory_items")
-      .delete()
-      .eq("device_id", deviceId)
-      .eq("id", itemId);
+    const { error } = await scopeInventoryQuery(
+      supabase.from("inventory_items").delete(),
+      deviceId,
+      itemId,
+    );
     if (error) {
       console.error("Supabase deleteInventoryItem error:", error.message);
       return false;

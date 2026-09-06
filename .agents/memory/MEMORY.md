@@ -2,3 +2,6 @@
 - [Edge drops large POST bodies](edge-large-post-body-rejection.md) — prod-only "received: 0" aborts = Replit edge rejecting large POST bodies; fix by client-direct-upload (Supabase signed URL) + tiny URL body, not keep-alive timeouts.
 - [Expo dev server login-prompt stall](expo-dev-server-login-prompt.md) — Expo Go "loads then times out" = `expo start` wedged on login prompt; fix with EXPO_OFFLINE=1 (NOT CI=1, which kills hot-reload) + free stale port 8081.
 - [RevenueCat in Expo Go](revenuecat-expo-go.md) — Expo Go cannot configure native RevenueCat or show live store pricing; never let offering retries call an unavailable singleton.
+- [Installation-auth rollout](installation-auth-rollout.md) — keep missing-token compatibility during adoption; do not close legacy claims before attestation or explicit dormant-user risk acceptance.
+- [Scan-photo privacy migration](scan-photo-privacy-migration.md) — historical cards depend on public URLs; migrate signed reads and stored references before making scan storage private.
+- [Supabase IPv6 direct DB](supabase-ipv6-direct-db.md) — direct Postgres resolves IPv6-only from this Replit; use the project's IPv4 Supavisor pooler for SQL migrations.

@@ -6,9 +6,13 @@ import { registerRoutes } from "./routes";
 import { ensureEbaySearchEventsSchema } from "./supabase";
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath } from "url";
 
 const app = express();
 const log = console.log;
+// Replit's edge is the sole trusted proxy. This makes req.ip safe for the
+// durable bootstrap limiter without trusting arbitrary forwarded chains.
+app.set("trust proxy", 1);
 
 // P1-6: don't leak the framework / version in response headers.
 app.disable("x-powered-by");
@@ -61,7 +65,7 @@ function setupCors(app: express.Application) {
       origins.add(`https://${process.env.REPLIT_DEV_DOMAIN}`);
     }
     if (process.env.REPLIT_DOMAINS) {
-      process.env.REPLIT_DOMAINS.split(",").forEach((d) => {
+      process.env.REPLIT_DOMAINS.split(",").forEach((d: string) => {
         origins.add(`https://${d.trim()}`);
       });
     }
@@ -118,6 +122,25 @@ function setupBodyParsing(app: express.Application) {
   app.use(express.urlencoded({ extended: false, limit: "10mb" }));
 }
 
+export function serializeApiResponseForLog(value: unknown): string {
+  return (
+    JSON.stringify(value, (key, entry) => {
+      const normalizedKey = key.replace(/[_-]/g, "").toLowerCase();
+      if (
+        normalizedKey.includes("token") ||
+        normalizedKey.includes("secret") ||
+        normalizedKey.includes("password") ||
+        normalizedKey === "authorization" ||
+        normalizedKey === "signedurl" ||
+        normalizedKey === "apikey"
+      ) {
+        return "[REDACTED]";
+      }
+      return entry;
+    }) ?? ""
+  );
+}
+
 function setupRequestLogging(app: express.Application) {
   app.use((req, res, next) => {
     const start = Date.now();
@@ -137,7 +160,7 @@ function setupRequestLogging(app: express.Application) {
 
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
       if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
+        logLine += ` :: ${serializeApiResponseForLog(capturedJsonResponse)}`;
       }
 
       if (logLine.length > 80) {
@@ -162,13 +185,27 @@ function getAppName(): string {
   }
 }
 
-function serveExpoManifest(platform: string, res: Response) {
-  const manifestPath = path.resolve(
+export function resolveExpoManifestPath(platform: string): string | null {
+  // Keep request-controlled input out of path construction entirely. The
+  // explicit branch (rather than sanitizing the supplied value) also makes
+  // traversal impossible if this helper is called from a new route later.
+  const platformDirectory =
+    platform === "ios" ? "ios" : platform === "android" ? "android" : null;
+  if (!platformDirectory) return null;
+
+  return path.resolve(
     process.cwd(),
     "static-build",
-    platform,
+    platformDirectory,
     "manifest.json",
   );
+}
+
+function serveExpoManifest(platform: string, res: Response) {
+  const manifestPath = resolveExpoManifestPath(platform);
+  if (!manifestPath) {
+    return res.status(400).json({ error: "Unsupported Expo platform" });
+  }
 
   if (!fs.existsSync(manifestPath)) {
     return res
@@ -255,7 +292,7 @@ function configureExpoAndLanding(app: express.Application) {
     }
 
     const platform = req.header("expo-platform");
-    if (platform && (platform === "ios" || platform === "android")) {
+    if (platform) {
       return serveExpoManifest(platform, res);
     }
 
@@ -308,7 +345,7 @@ function setupErrorHandler(app: express.Application) {
   });
 }
 
-(async () => {
+export async function startServer(): Promise<void> {
   setupSecurityHeaders(app);
   setupCors(app);
   setupBodyParsing(app);
@@ -348,4 +385,11 @@ function setupErrorHandler(app: express.Application) {
       log(`express server serving on port ${port}`);
     },
   );
-})();
+}
+
+// Avoid opening a listener when focused unit tests import path-validation
+// helpers from this module.
+const entryPoint = process.argv[1] ? path.resolve(process.argv[1]) : "";
+if (entryPoint === fileURLToPath(import.meta.url)) {
+  void startServer();
+}

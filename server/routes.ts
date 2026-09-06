@@ -1,4 +1,4 @@
-import type { Express, Request, Response } from "express";
+import type { Express, NextFunction, Request, Response } from "express";
 import { createServer, type Server } from "node:http";
 import { getGuestScanCount, incrementGuestScan } from "./db";
 import {
@@ -13,6 +13,7 @@ import {
   deleteInventoryItem,
   insertScanImage,
   pruneDeviceScanImages,
+  deviceOwnsScanImage,
 } from "./supabase";
 import { cleanQueryWithAI, identifyProductFromImageAndText } from "./gemini";
 import { checkProviderBudget } from "./provider-budget";
@@ -22,6 +23,14 @@ import {
   RevenueCatConfirmationRateLimiter,
 } from "./revenuecat-confirmation";
 import { hasReachedFreeScanLimit } from "../shared/scan-limits";
+import { createInstallationAuth } from "./installation-auth";
+import { createSupabaseInstallationAuthPersistence } from "./supabase-installation-auth";
+import { createDurableBootstrapReservation } from "./bootstrap-budget";
+import {
+  createScanImagePath,
+  ownedScanImagePathFromPublicUrl,
+  scanImageExtension,
+} from "./scan-storage-path";
 
 /**
  * Group C Part B / P0-1: get the authoritative Pro status for this request.
@@ -41,9 +50,10 @@ import { hasReachedFreeScanLimit } from "../shared/scan-limits";
  * playbook. Unset the env var → instant rollback to legacy behavior,
  * no code revert needed.
  */
-async function getIsPro(req: Request): Promise<boolean> {
+async function getIsPro(req: Request, subject?: string): Promise<boolean> {
   if (process.env.VERIFY_PRO_VIA_RC === "true") {
-    const deviceId = req.headers["x-device-id"] as string | undefined;
+    const deviceId =
+      subject ?? (req.headers["x-device-id"] as string | undefined);
     if (!deviceId) return false;
     return await verifyProViaRevenueCat(deviceId);
   }
@@ -106,7 +116,7 @@ function isUploadUrlRateLimited(deviceId: string): boolean {
   );
 }
 
-setInterval(
+const rateLimitCleanupTimer = setInterval(
   () => {
     const now = Date.now();
     for (const map of [
@@ -126,6 +136,7 @@ setInterval(
   },
   5 * 60 * 1000,
 );
+rateLimitCleanupTimer.unref();
 
 async function deleteSupabaseImage(fileName: string): Promise<void> {
   if (!supabase || !fileName) return;
@@ -138,6 +149,7 @@ async function deleteSupabaseImage(fileName: string): Promise<void> {
 
 async function uploadImageForLens(
   imageBase64: string,
+  deviceId: string,
 ): Promise<{ url: string; supabaseFileName: string | null } | null> {
   const cleanBase64 = imageBase64.replace(/^data:image\/\w+;base64,/, "");
 
@@ -148,10 +160,16 @@ async function uploadImageForLens(
     async () => {
       if (!supabase) return null;
       const mimeMatch = imageBase64.match(/^data:([^;]+);base64,/);
-      const mimeType = mimeMatch ? mimeMatch[1] : "image/jpeg";
-      const ext = mimeType.split("/")[1]?.replace("jpeg", "jpg") || "jpg";
+      const mimeType = mimeMatch ? mimeMatch[1].toLowerCase() : "image/jpeg";
+      const ext = scanImageExtension(
+        mimeType.split("/")[1]?.replace("jpeg", "jpg"),
+      );
+      if (!ext) {
+        console.error("Unsupported scan image type:", mimeType);
+        return null;
+      }
       const imageBuffer = Buffer.from(cleanBase64, "base64");
-      const fileName = `${Date.now()}-${Math.random().toString(36).substring(2, 11)}.${ext}`;
+      const fileName = createScanImagePath(deviceId, ext);
       const { error } = await supabase.storage
         .from("scan-images")
         .upload(fileName, imageBuffer, {
@@ -319,7 +337,7 @@ async function searchWithScrapingDog(
     };
   }
 
-  // P0-8: per-Pro-customer monthly budget cap.
+  // P0-8: per-installation monthly budget cap.
   const budgetOk = await checkProviderBudget("scrapingdog", customerKey, isPro);
   if (!budgetOk) {
     return {
@@ -436,7 +454,7 @@ async function searchWithSearchApi(
     };
   }
 
-  // P0-8: per-Pro-customer monthly budget cap.
+  // P0-8: per-installation monthly budget cap.
   const budgetOk = await checkProviderBudget("searchapi", customerKey, isPro);
   if (!budgetOk) {
     return {
@@ -591,7 +609,7 @@ async function searchShoppingByQuery(
     };
   }
 
-  // P0-8: per-Pro-customer monthly budget cap.
+  // P0-8: per-installation monthly budget cap.
   const budgetOk = await checkProviderBudget("searchapi", customerKey, isPro);
   if (!budgetOk) {
     return {
@@ -962,7 +980,7 @@ async function runEbaySearchAttempt(
   customerKey: string,
   isPro: boolean,
 ): Promise<EbaySearchAttempt> {
-  // P0-8: per-Pro-customer monthly budget cap.
+  // P0-8: per-installation monthly budget cap.
   const budgetOk = await checkProviderBudget("searchapi", customerKey, isPro);
   if (!budgetOk) {
     return { ok: false, reason: "budget_cap_searchapi" };
@@ -1038,7 +1056,7 @@ async function runEbaySerpApiAttempt(
   customerKey: string,
   isPro: boolean,
 ): Promise<EbaySearchAttempt> {
-  // P0-8: per-Pro-customer monthly budget cap.
+  // P0-8: per-installation monthly budget cap.
   const budgetOk = await checkProviderBudget("serpapi", customerKey, isPro);
   if (!budgetOk) {
     return { ok: false, reason: "budget_cap_serpapi" };
@@ -1291,7 +1309,7 @@ const isCascadeTotalServiceFailure = (outcome: EbayCascadeOutcome): boolean =>
   !outcome.searchReason.startsWith("ok_") &&
   outcome.serpReason !== "skipped_searchapi_won";
 
-// P0-8 UX: when the cascade failure is specifically because the per-Pro
+// P0-8 UX: when the cascade failure is specifically because the per-installation
 // monthly cap was hit (not a real provider outage), surface that as a
 // distinct response so the client can render a "you're out of scans this
 // month" UI instead of the generic "service error". Detection: any of the
@@ -1536,12 +1554,54 @@ const isProductLikeSource = (source: string) => {
 };
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  const installationAuth = createInstallationAuth({
+    persistence: createSupabaseInstallationAuthPersistence(),
+    durableBootstrapReservation: createDurableBootstrapReservation(),
+  });
+  const requireInstallationAuth =
+    process.env.REQUIRE_INSTALLATION_AUTH === "true"
+      ? installationAuth.requireInstallationAuth
+      : installationAuth.optionalInstallationAuth;
+  const resolveInstallationSubject = (
+    req: Request,
+    res: Response,
+    next: NextFunction,
+  ) => {
+    const installation = res.locals.installation as { sub: string } | undefined;
+    const headerDeviceId = req.headers["x-device-id"];
+    const suppliedHeader =
+      typeof headerDeviceId === "string" ? headerDeviceId : undefined;
+    const pathDeviceId =
+      typeof req.params.deviceId === "string" ? req.params.deviceId : undefined;
+    if (installation) {
+      if (
+        (suppliedHeader !== undefined && suppliedHeader !== installation.sub) ||
+        (pathDeviceId !== undefined && pathDeviceId !== installation.sub)
+      ) {
+        res.status(403).json({ error: "Installation subject mismatch" });
+        return;
+      }
+      res.locals.installationSubject = installation.sub;
+    } else {
+      // Compatibility mode only reaches this branch when no bearer was sent.
+      res.locals.installationSubject = pathDeviceId ?? suppliedHeader;
+    }
+    next();
+  };
+  const protectedRoute = [requireInstallationAuth, resolveInstallationSubject];
+
+  app.post(
+    "/api/auth/installations/bootstrap",
+    installationAuth.bootstrapHandler,
+  );
+  app.post("/api/auth/installations/renew", installationAuth.renewHandler);
+
   app.post(
     "/api/revenuecat/confirm-pro",
+    ...protectedRoute,
     async (req: Request, res: Response) => {
-      const rawDeviceId = req.headers["x-device-id"];
       const deviceId =
-        typeof rawDeviceId === "string" ? rawDeviceId.trim() : "";
+        (res.locals.installationSubject as string | undefined)?.trim() || "";
       if (!isValidRevenueCatDeviceId(deviceId)) {
         return res.status(400).json({ error: "Device ID is required" });
       }
@@ -1570,9 +1630,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // public URL to /api/scan-with-lens. Uses the server's service-role key;
   // signed upload URLs bypass RLS, so no client credential or bucket policy
   // is required.
-  app.post("/api/scan-upload-url", async (req: Request, res: Response) => {
+  app.post(
+    "/api/scan-upload-url",
+    ...protectedRoute,
+    async (req: Request, res: Response) => {
     try {
-      const deviceId = req.headers["x-device-id"] as string | undefined;
+        const deviceId = res.locals.installationSubject as string | undefined;
       if (!deviceId) {
         return res.status(400).json({ error: "Device ID is required" });
       }
@@ -1584,14 +1647,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       if (!supabase) {
         return res.status(503).json({ error: "Upload service unavailable" });
       }
-      const rawExt =
-        typeof req.body?.ext === "string" ? req.body.ext.toLowerCase() : "jpg";
-      const ext = /^[a-z0-9]{1,5}$/.test(rawExt)
-        ? rawExt.replace("jpeg", "jpg")
-        : "jpg";
-      const fileName = `${Date.now()}-${Math.random()
-        .toString(36)
-        .substring(2, 11)}.${ext}`;
+        const ext =
+          req.body?.ext === undefined ? "jpg" : scanImageExtension(req.body.ext);
+        if (!ext) {
+          return res.status(400).json({ error: "Unsupported image extension" });
+        }
+        const fileName = createScanImagePath(deviceId, ext);
       const { data, error } = await supabase.storage
         .from("scan-images")
         .createSignedUploadUrl(fileName);
@@ -1603,7 +1664,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
         .from("scan-images")
         .getPublicUrl(fileName);
       if (!pub?.publicUrl) {
-        return res.status(502).json({ error: "Could not resolve public URL" });
+          return res
+            .status(502)
+            .json({ error: "Could not resolve public URL" });
       }
       return res.json({
         signedUrl: data.signedUrl,
@@ -1614,15 +1677,19 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("scan-upload-url error:", err);
       return res.status(500).json({ error: "Failed to create upload URL" });
     }
-  });
+    },
+  );
 
-  app.post("/api/scan-with-lens", async (req: Request, res: Response) => {
+  app.post(
+    "/api/scan-with-lens",
+    ...protectedRoute,
+    async (req: Request, res: Response) => {
     let supabaseFileName: string | null = null;
     try {
-      const deviceId = req.headers["x-device-id"] as string | undefined;
+        const deviceId = res.locals.installationSubject as string | undefined;
       // P0-1: when VERIFY_PRO_VIA_RC=true, this verifies via RevenueCat
       // REST instead of trusting the client header. See getIsPro() above.
-      const isPro = await getIsPro(req);
+        const isPro = await getIsPro(req, deviceId);
 
       if (!deviceId) {
         return res.status(400).json({ error: "Device ID is required" });
@@ -1662,30 +1729,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
         imageUrl = providedImageUrl.trim();
         // SECURITY: only grant tracking/prune (delete) authority when the URL
         // is unambiguously in OUR Supabase scan-images bucket. Otherwise an
-        // attacker could pass any URL containing "/scan-images/" (or a
-        // traversal payload) and make the no-results/error cleanup path delete
-        // an arbitrary object. Require the exact public prefix and a safe,
-        // single-segment filename. Any other URL is treated as a plain external
-        // image with NO delete authority (supabaseFileName stays null).
-        const supabaseBase = (process.env.SUPABASE_URL || "").replace(
-          /\/+$/,
-          "",
+          // Only the current installation's canonical nested path receives
+          // tracking/pruning authority. Legacy flat public URLs still work as
+          // Lens inputs, but deliberately remain untrusted for deletion.
+          supabaseFileName = ownedScanImagePathFromPublicUrl(
+            imageUrl,
+            process.env.SUPABASE_URL,
+            deviceId,
         );
-        const publicPrefix = supabaseBase
-          ? `${supabaseBase}/storage/v1/object/public/scan-images/`
-          : "";
-        if (publicPrefix && imageUrl.startsWith(publicPrefix)) {
-          const candidate = imageUrl
-            .slice(publicPrefix.length)
-            .split("?")[0]
-            .split("#")[0];
-          supabaseFileName = /^[A-Za-z0-9._-]+$/.test(candidate)
-            ? candidate
-            : null;
-        }
       } else {
         console.log("Uploading image for Google Lens search...");
-        const uploadResult = await uploadImageForLens(imageBase64);
+          const uploadResult = await uploadImageForLens(imageBase64, deviceId);
 
         if (!uploadResult) {
           return res
@@ -1698,7 +1752,11 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       console.log("Searching with Google Lens...");
-      const lensResult = await searchWithGoogleLens(imageUrl, deviceId, isPro);
+        const lensResult = await searchWithGoogleLens(
+          imageUrl,
+          deviceId,
+          isPro,
+        );
 
       // P0-8 UX: distinguish "Lens couldn't identify the product" from "this
       // Pro user has used all their monthly Lens scans". The latter must NOT
@@ -1859,7 +1917,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Lens scan error:", error);
       res.status(500).json({ error: "Failed to scan product" });
     }
-  });
+    },
+  );
 
   // "Correct a wrong scan" — when Lens mis-identified a product, the user types
   // what it actually is. We combine that free text with their saved scan photo
@@ -1867,11 +1926,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
   // retail listings/prices from text via SearchAPI Google Shopping. This path
   // is deliberately FREE: it never increments the guest scan counter, so a
   // correction doesn't cost the user one of their free lifetime scans. Rate
-  // limiting and Pro per-customer provider budgets still apply.
-  app.post("/api/refine-scan", async (req: Request, res: Response) => {
+  // limiting and per-installation provider budgets still apply.
+  app.post(
+    "/api/refine-scan",
+    ...protectedRoute,
+    async (req: Request, res: Response) => {
     try {
-      const deviceId = req.headers["x-device-id"] as string | undefined;
-      const isPro = await getIsPro(req);
+        const deviceId = res.locals.installationSubject as string | undefined;
+        const isPro = await getIsPro(req, deviceId);
 
       if (!deviceId) {
         return res.status(400).json({ error: "Device ID is required" });
@@ -1885,19 +1947,27 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       const { imageUrl: providedImageUrl, userDetails } = req.body;
 
-      if (typeof userDetails !== "string" || userDetails.trim().length === 0) {
+        if (
+          typeof userDetails !== "string" ||
+          userDetails.trim().length === 0
+        ) {
         return res.status(400).json({ error: "Details are required" });
       }
       if (userDetails.length > 500) {
         return res.status(400).json({ error: "Details are too long" });
       }
 
-      // SSRF guard: only fetch images that are unambiguously in OUR own
-      // Supabase scan-images bucket. Any other URL is ignored (identification
-      // falls back to the user's text alone) so we never let a caller make the
-      // server fetch an arbitrary URL.
+        // SSRF and ownership guard: image-assisted corrections may only use an
+        // exact scan-image row belonging to this installation. Omitting an image
+        // remains supported for older clients and text-only corrections.
       let safeImageUrl: string | null = null;
+        if (providedImageUrl != null && typeof providedImageUrl !== "string") {
+          return res
+            .status(403)
+            .json({ error: "Scan image is not owned by this device" });
+        }
       if (typeof providedImageUrl === "string" && providedImageUrl.trim()) {
+          const requestedImageUrl = providedImageUrl.trim();
         const supabaseBase = (process.env.SUPABASE_URL || "").replace(
           /\/+$/,
           "",
@@ -1905,9 +1975,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
         const publicPrefix = supabaseBase
           ? `${supabaseBase}/storage/v1/object/public/scan-images/`
           : "";
-        if (publicPrefix && providedImageUrl.trim().startsWith(publicPrefix)) {
-          safeImageUrl = providedImageUrl.trim();
+          if (
+            !publicPrefix ||
+            !requestedImageUrl.startsWith(publicPrefix) ||
+            !(await deviceOwnsScanImage(deviceId, requestedImageUrl))
+          ) {
+            return res
+              .status(403)
+              .json({ error: "Scan image is not owned by this device" });
         }
+          safeImageUrl = requestedImageUrl;
       }
 
       const correctedQuery = await identifyProductFromImageAndText(
@@ -2009,9 +2086,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // real "no results" so the client can prompt for more detail rather than
       // replacing the screen with an empty success payload.
       if (listings.length === 0) {
-        return res
-          .status(200)
-          .json({ noResults: true, refined: true, productName, totalScans: 0 });
+          return res.status(200).json({
+            noResults: true,
+            refined: true,
+            productName,
+            totalScans: 0,
+          });
       }
 
       // FREE re-research: intentionally NOT calling incrementGuestScan here.
@@ -2049,14 +2129,18 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Refine scan error:", error);
       res.status(500).json({ error: "Failed to refine scan" });
     }
-  });
+    },
+  );
 
-  app.post("/api/ebay-sold-search", async (req: Request, res: Response) => {
+  app.post(
+    "/api/ebay-sold-search",
+    ...protectedRoute,
+    async (req: Request, res: Response) => {
     try {
-      const deviceId = req.headers["x-device-id"] as string | undefined;
+        const deviceId = res.locals.installationSubject as string | undefined;
       // P0-1: when VERIFY_PRO_VIA_RC=true, this verifies via RevenueCat
       // REST instead of trusting the client header. See getIsPro() above.
-      const isPro = await getIsPro(req);
+        const isPro = await getIsPro(req, deviceId);
 
       if (!deviceId) {
         return res.status(400).json({ error: "Device ID is required" });
@@ -2094,7 +2178,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // zero usable priced results (see `runEbayWaterfall` above).
       const apiKey = process.env.SEARCHAPI_API_KEY;
       if (!apiKey) {
-        return res.status(500).json({ error: "Search API key not configured" });
+          return res
+            .status(500)
+            .json({ error: "Search API key not configured" });
       }
       const serpApiKey = process.env.SERPAPI_API_KEY;
 
@@ -2354,13 +2440,16 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // visible — pulls device/query info from the request if available.
       try {
         const deviceId =
-          (req.headers["x-device-id"] as string | undefined) || "unknown";
+            (res.locals.installationSubject as string | undefined) || "unknown";
         // Best-effort analytics in an error handler — intentionally use
         // the unverified client header here. Adding a synchronous RC
         // roundtrip in an error path would risk masking the original
         // exception. The `is_pro` column on this analytics row is purely
         // informational (not used for entitlement decisions).
-        const isPro = req.headers["x-is-pro"] === "true";
+          const isPro =
+            process.env.VERIFY_PRO_VIA_RC === "true"
+              ? false
+              : req.headers["x-is-pro"] === "true";
         const rawQuery =
           typeof req.body?.searchQuery === "string"
             ? req.body.searchQuery.slice(0, 200)
@@ -2381,13 +2470,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
       res.status(500).json({ error: "Failed to search eBay sold data" });
     }
-  });
+    },
+  );
 
   app.get(
     "/api/device-stats/:deviceId",
+    ...protectedRoute,
     async (req: Request, res: Response) => {
       try {
-        const deviceId = req.params.deviceId;
+        const deviceId = res.locals.installationSubject as string | undefined;
         if (typeof deviceId !== "string" || !deviceId) {
           return res.status(400).json({ error: "Missing deviceId" });
         }
@@ -2436,9 +2527,12 @@ export async function registerRoutes(app: Express): Promise<Server> {
     return s;
   };
 
-  app.get("/api/inventory/:deviceId", async (req: Request, res: Response) => {
+  app.get(
+    "/api/inventory/:deviceId",
+    ...protectedRoute,
+    async (req: Request, res: Response) => {
     try {
-      const { deviceId } = req.params;
+        const deviceId = res.locals.installationSubject as string | undefined;
       if (!isValidDeviceId(deviceId))
         return res.status(400).json({ error: "Invalid deviceId" });
       if (isInventoryRateLimited(deviceId)) {
@@ -2452,11 +2546,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("List inventory error:", error);
       res.status(500).json({ error: "Failed to load inventory" });
     }
-  });
+    },
+  );
 
-  app.post("/api/inventory/:deviceId", async (req: Request, res: Response) => {
+  app.post(
+    "/api/inventory/:deviceId",
+    ...protectedRoute,
+    async (req: Request, res: Response) => {
     try {
-      const { deviceId } = req.params;
+        const deviceId = res.locals.installationSubject as string | undefined;
       if (!isValidDeviceId(deviceId))
         return res.status(400).json({ error: "Invalid deviceId" });
       if (isInventoryRateLimited(deviceId)) {
@@ -2494,7 +2592,8 @@ export async function registerRoutes(app: Express): Promise<Server> {
         productName: cleanedName,
         imageUrl: typeof imageUrl === "string" ? imageUrl : null,
         purchasePrice: price,
-        purchasedAt: typeof purchasedAt === "string" ? purchasedAt : undefined,
+          purchasedAt:
+            typeof purchasedAt === "string" ? purchasedAt : undefined,
         notes: typeof notes === "string" ? notes : null,
         soldPrice: typeof soldPrice === "number" ? soldPrice : null,
         soldAt: typeof soldAt === "string" ? soldAt : null,
@@ -2507,13 +2606,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
       console.error("Create inventory error:", error);
       res.status(500).json({ error: "Failed to create inventory item" });
     }
-  });
+    },
+  );
 
   app.patch(
     "/api/inventory/:deviceId/:itemId",
+    ...protectedRoute,
     async (req: Request, res: Response) => {
       try {
-        const deviceId = req.params.deviceId;
+        const deviceId = res.locals.installationSubject as string | undefined;
         const itemId = req.params.itemId;
         if (
           !isValidDeviceId(deviceId) ||
@@ -2579,9 +2680,10 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
   app.delete(
     "/api/inventory/:deviceId/:itemId",
+    ...protectedRoute,
     async (req: Request, res: Response) => {
       try {
-        const deviceId = req.params.deviceId;
+        const deviceId = res.locals.installationSubject as string | undefined;
         const itemId = req.params.itemId;
         if (
           !isValidDeviceId(deviceId) ||

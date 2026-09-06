@@ -1,4 +1,8 @@
 import { QueryClient, QueryFunction } from "@tanstack/react-query";
+import {
+  authenticatedFetch,
+  configureInstallationAuth,
+} from "@/lib/installation-auth";
 
 /**
  * Gets the base URL for the Express API server (e.g., "http://localhost:3000")
@@ -23,6 +27,8 @@ export function getApiUrl(): string {
 
   return new URL(`${scheme}://${host}`).href;
 }
+
+configureInstallationAuth(getApiUrl);
 
 async function throwIfResNotOk(res: Response) {
   if (!res.ok) {
@@ -49,7 +55,7 @@ export async function apiRequest(
     headers["Authorization"] = `Bearer ${authToken}`;
   }
 
-  const res = await fetch(url, {
+  const res = await authenticatedFetch(url, {
     method,
     headers,
     body: data ? JSON.stringify(data) : undefined,
@@ -69,7 +75,7 @@ export const getQueryFn: <T>(options: {
     const baseUrl = getApiUrl();
     const url = new URL(queryKey.join("/") as string, baseUrl);
 
-    const res = await fetch(url, {
+    const res = await authenticatedFetch(url, {
       credentials: "include",
     });
 

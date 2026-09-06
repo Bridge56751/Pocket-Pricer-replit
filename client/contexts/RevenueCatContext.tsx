@@ -6,9 +6,6 @@ import React, {
   ReactNode,
 } from "react";
 import { Platform } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import * as SecureStore from "expo-secure-store";
-import * as Application from "expo-application";
 import Purchases, {
   PurchasesPackage,
   CustomerInfo,
@@ -19,6 +16,10 @@ import {
   confirmProEntitlement,
   isCancelledPurchaseError,
 } from "@/lib/pro-entitlement-confirmation";
+import {
+  authenticatedFetch,
+  getOrCreateDeviceId,
+} from "@/lib/installation-auth";
 
 const IOS_REVENUECAT_API_KEY = process.env.EXPO_PUBLIC_REVENUECAT_API_KEY || "";
 const ANDROID_REVENUECAT_API_KEY =
@@ -34,53 +35,6 @@ const hasActiveProEntitlement = (info: CustomerInfo | null) => {
   return PRO_ENTITLEMENT_IDS.some(
     (identifier) => identifier in info.entitlements.active,
   );
-};
-
-// Group C / P0-1A: read the same device ID AuthContext stores so we can
-// alias it onto the user's RevenueCat subscriber record. This MUST mirror
-// the implementation in client/contexts/AuthContext.tsx — both files compute
-// the same string and share storage keys. We re-implement here (instead of
-// importing) because RevenueCatProvider mounts ABOVE AuthProvider in the
-// React tree, so the AuthContext hook isn't available yet when this runs.
-const SECURE_DEVICE_ID_KEY = "pocket_pricer_device_id_v2";
-
-const getOrCreateDeviceId = async (): Promise<string> => {
-  if (Platform.OS === "web") {
-    try {
-      let id = await AsyncStorage.getItem("@pocket_pricer_device_id");
-      if (!id) {
-        id = `web_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-        await AsyncStorage.setItem("@pocket_pricer_device_id", id);
-      }
-      return id;
-    } catch {
-      return `web_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-    }
-  }
-
-  try {
-    const stored = await SecureStore.getItemAsync(SECURE_DEVICE_ID_KEY);
-    if (stored) return stored;
-  } catch {}
-
-  let hardwareId: string | null = null;
-  try {
-    if (Platform.OS === "ios") {
-      hardwareId = await Application.getIosIdForVendorAsync();
-    } else if (Platform.OS === "android") {
-      hardwareId = Application.getAndroidId();
-    }
-  } catch {}
-
-  const deviceId = hardwareId
-    ? `hw_${hardwareId}`
-    : `device_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-
-  try {
-    await SecureStore.setItemAsync(SECURE_DEVICE_ID_KEY, deviceId);
-  } catch {}
-
-  return deviceId;
 };
 
 interface RevenueCatContextType {
@@ -352,7 +306,7 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
     signal?: AbortSignal,
   ): Promise<boolean> => {
     const deviceId = await getOrCreateDeviceId();
-    const response = await fetch(
+    const response = await authenticatedFetch(
       new URL("/api/revenuecat/confirm-pro", getApiUrl()).toString(),
       {
         method: "POST",

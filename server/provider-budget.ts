@@ -1,24 +1,25 @@
 /**
- * P0-8: per-Pro-customer monthly budget cap for paid third-party providers.
+ * P0-8: global and per-installation monthly caps for paid third-party
+ * providers.
  *
  * Why this exists
  * ---------------
- * Without a per-Pro-customer monthly cap, a single Pro subscriber can drain
+ * Without durable global and per-installation monthly caps, subscribers can drain
  * the whole plan budget for SearchAPI / SerpAPI / ScrapingDog / Gemini in a
  * day or two — by accident (a runaway client) or on purpose (rotating
  * device IDs after P0-1 ships). Worst-case math is in EXECUTIVE_BRIEF.md
  * "Problem 3" / ARCHITECTURE_RECOMMENDATIONS.md Section 1.
  *
- * Free users are bounded by the shared lifetime scan allowance in routes.ts, so
- * this module deliberately doesn't enforce per-Free caps — the lifetime cap
- * already does that job, and counting free-tier calls in this table would
- * just be noise.
+ * Free users also receive durable provider caps. The shared lifetime scan
+ * allowance is useful, but corrections and fallback requests can consume
+ * provider calls without incrementing that allowance.
  *
  * Customer identity
  * -----------------
  * Today the "customer key" passed in is the device ID. That's deliberately
  * weak as defense-in-depth: a determined attacker can rotate device IDs to
- * evade. The reason we ship it now anyway is:
+ * evade its cap. The global cap below closes that gap. The reason we retain
+ * the installation cap is:
  *   - it caps real Pro users from accidentally running away with the budget
  *   - the architecture doesn't change when P0-1 lands; we just start passing
  *     the verified RevenueCat user ID instead of the device ID.
@@ -34,25 +35,22 @@
  *     if (!ok) return { ok: false, reason: "budget_cap_searchapi" };
  *     // ...do the fetch()...
  *
- * checkProviderBudget() always returns true for free users (their lifetime
- * cap protects them). For Pro users it increments the counter atomically
- * via the increment_provider_usage Postgres function and returns false if
- * the post-increment count exceeds the configured cap.
+ * checkProviderBudget() reserves both counters in one database transaction.
  *
  * Failure handling
  * ----------------
- * If the database call itself fails (Supabase down, network blip), we fail
- * OPEN — the request proceeds. Reasoning: a transient analytics-table outage
- * shouldn't degrade the user-facing product. The downside (a few extra paid
- * calls during an incident) is much smaller than the upside (the app keeps
- * working). If you'd rather fail closed, flip the `failOpen` constant below.
+ * If the database call itself fails (Supabase down, network blip), paid
+ * provider calls fail CLOSED. This storage is part of the allowance check,
+ * not optional analytics: permitting calls while it is unavailable would
+ * make every configured cap unenforceable. Errors are logged distinctly from
+ * an exhausted cap so an outage remains diagnosable as a service failure.
  */
 
 import { supabase } from "./supabase";
 
 export type ProviderName = "searchapi" | "serpapi" | "scrapingdog" | "gemini";
 
-// Per-Pro-customer monthly call caps. From the project owner's spec
+// Per-Pro-installation monthly call caps. From the project owner's spec
 // (2026-04-30): 1000 SearchAPI, 100 SerpAPI, 1000 ScrapingDog per Pro
 // customer per month. Gemini cap is a safety guard — query cleaning is cheap
 // (~$0.001/call) so a generous limit is fine, but unbounded would still let
@@ -67,6 +65,25 @@ const DEFAULT_PER_PRO_CAPS: Record<ProviderName, number> = {
   gemini: 1000,
 };
 
+// Free installations have enough headroom for ten ordinary scans plus a few
+// legitimate corrections, while preventing the correction endpoint from
+// becoming an unmetered paid-provider relay.
+const DEFAULT_PER_FREE_CAPS: Record<ProviderName, number> = {
+  searchapi: 50,
+  serpapi: 20,
+  scrapingdog: 50,
+  gemini: 50,
+};
+
+// Per-provider project ceilings. These leave room for normal aggregate usage
+// while containing a runaway rollout or installation-ID rotation attack.
+const DEFAULT_GLOBAL_CAPS: Record<ProviderName, number> = {
+  searchapi: 10000,
+  serpapi: 2000,
+  scrapingdog: 10000,
+  gemini: 10000,
+};
+
 // Static env-var map so eslint's no-process-env-dynamic-access rule is happy
 // AND so it's grep-able which env vars exist.
 const ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
@@ -76,16 +93,44 @@ const ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
   gemini: process.env.PRO_CAP_GEMINI,
 };
 
-function getCap(provider: ProviderName): number {
-  const raw = ENV_OVERRIDES[provider];
+const FREE_ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
+  searchapi: process.env.FREE_CAP_SEARCHAPI,
+  serpapi: process.env.FREE_CAP_SERPAPI,
+  scrapingdog: process.env.FREE_CAP_SCRAPINGDOG,
+  gemini: process.env.FREE_CAP_GEMINI,
+};
+
+const GLOBAL_ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
+  searchapi: process.env.GLOBAL_CAP_SEARCHAPI,
+  serpapi: process.env.GLOBAL_CAP_SERPAPI,
+  scrapingdog: process.env.GLOBAL_CAP_SCRAPINGDOG,
+  gemini: process.env.GLOBAL_CAP_GEMINI,
+};
+
+function getCap(provider: ProviderName, isPro: boolean): number {
+  const raw = (isPro ? ENV_OVERRIDES : FREE_ENV_OVERRIDES)[provider];
+  const defaults = isPro ? DEFAULT_PER_PRO_CAPS : DEFAULT_PER_FREE_CAPS;
+  const tier = isPro ? "PRO" : "FREE";
   if (raw) {
     const parsed = parseInt(raw, 10);
     if (Number.isFinite(parsed) && parsed > 0) return parsed;
     console.warn(
-      `[provider-budget] Invalid PRO_CAP_${provider.toUpperCase()}="${raw}", falling back to default ${DEFAULT_PER_PRO_CAPS[provider]}`,
+      `[provider-budget] Invalid ${tier}_CAP_${provider.toUpperCase()}="${raw}", falling back to default ${defaults[provider]}`,
     );
   }
-  return DEFAULT_PER_PRO_CAPS[provider];
+  return defaults[provider];
+}
+
+function getGlobalCap(provider: ProviderName): number {
+  const raw = GLOBAL_ENV_OVERRIDES[provider];
+  if (raw) {
+    const parsed = parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    console.warn(
+      `[provider-budget] Invalid GLOBAL_CAP_${provider.toUpperCase()}="${raw}", falling back to default ${DEFAULT_GLOBAL_CAPS[provider]}`,
+    );
+  }
+  return DEFAULT_GLOBAL_CAPS[provider];
 }
 
 function currentYearMonth(): string {
@@ -95,79 +140,100 @@ function currentYearMonth(): string {
   return `${yyyy}-${mm}`;
 }
 
-const failOpen = true;
+type ProviderBudgetRpc = (
+  functionName: string,
+  args: {
+    p_customer_key: string;
+    p_provider: ProviderName;
+    p_year_month: string;
+    p_installation_cap: number;
+    p_global_cap: number;
+  },
+) => PromiseLike<{ data: unknown; error: { message: string } | null }>;
 
 /**
  * Atomically increments the (customer, provider, month) counter and returns
  * `true` if the call should proceed, `false` if the cap is exceeded.
  *
- * Free users always return `true` — they're bounded elsewhere by the shared
- * lifetime scan allowance.
- *
- * On infrastructure failure: returns `true` (fail-open). See module-level
+ * On infrastructure failure: returns `false` (fail-closed). See module-level
  * docstring for the rationale.
  */
 export async function checkProviderBudget(
   provider: ProviderName,
   customerKey: string,
   isPro: boolean,
+  rpc: ProviderBudgetRpc | null = supabase
+    ? ((supabase.rpc as any).bind(supabase) as ProviderBudgetRpc)
+    : null,
 ): Promise<boolean> {
-  // Free users: don't count, don't cap. The shared lifetime scan limit in
-  // /api/scan-with-lens + /api/ebay-sold-search already bounds them.
-  if (!isPro) return true;
-
   // Defensive: the rest of the server requires a non-empty deviceId before
-  // reaching paid-call sites, but if a refactor changes that, fail open
-  // rather than throw.
+  // reaching paid-call sites. A missing key cannot be safely metered.
   if (!customerKey) {
     console.warn(
-      `[provider-budget] Empty customerKey for ${provider}; allowing through`,
+      `[provider-budget] Empty customerKey for ${provider}; denying provider call`,
     );
-    return true;
+    return false;
   }
 
-  if (!supabase) {
-    // Analytics disabled — don't pretend to enforce limits we can't track.
-    return true;
-  }
-
-  const cap = getCap(provider);
+  const cap = getCap(provider, isPro);
+  const globalCap = getGlobalCap(provider);
   const yearMonth = currentYearMonth();
 
   try {
     // Cast to any to dodge the supabase-js generic-parameter inference issue
     // that types every RPC call as never (SECURITY_REVIEW.md P1-9). This is
     // the same workaround the rest of server/* uses for table queries.
-    const { data, error } = await (supabase.rpc as any)(
-      "increment_provider_usage",
-      {
-        p_customer_key: customerKey,
-        p_provider: provider,
-        p_year_month: yearMonth,
-      },
-    );
-
-    if (error) {
+    if (!rpc) {
       console.error(
-        `[provider-budget] RPC error for ${provider}/${customerKey.slice(0, 12)}…/${yearMonth}: ${error.message}`,
-      );
-      return failOpen;
-    }
-
-    const count = typeof data === "number" ? data : Number(data);
-    if (!Number.isFinite(count)) {
-      console.error(
-        `[provider-budget] Unexpected RPC return for ${provider}: ${JSON.stringify(data)}`,
-      );
-      return failOpen;
-    }
-
-    if (count > cap) {
-      console.warn(
-        `[provider-budget] CAP EXCEEDED ${provider} customer=${customerKey.slice(0, 12)}… month=${yearMonth} count=${count} cap=${cap}`,
+        `[provider-budget] Storage unavailable for ${provider}; denying provider call`,
       );
       return false;
     }
+
+    const { data, error } = await rpc("reserve_provider_usage", {
+      p_customer_key: customerKey,
+      p_provider: provider,
+      p_year_month: yearMonth,
+      p_installation_cap: cap,
+      p_global_cap: globalCap,
+    });
+
+    if (error) {
+      console.error(
+        `[provider-budget] RPC error for ${provider}/${yearMonth}: ${error.message}`,
+      );
+      return false;
+    }
+    if (
+      !data ||
+      typeof data !== "object" ||
+      typeof (data as { allowed?: unknown }).allowed !== "boolean" ||
+      !Number.isSafeInteger(
+        (data as { global_count?: unknown }).global_count,
+      ) ||
+      !Number.isSafeInteger(
+        (data as { installation_count?: unknown }).installation_count,
+      ) ||
+      (data as { global_count: number }).global_count < 0 ||
+      (data as { installation_count: number }).installation_count < 0
+    ) {
+      console.error(
+        `[provider-budget] Unexpected RPC return for ${provider}: ${JSON.stringify(data)}`,
+      );
+      return false;
+    }
+    const reservation = data as {
+      allowed: boolean;
+      global_count: number;
+      installation_count: number;
+    };
+    if (!reservation.allowed) {
+      console.warn(
+        `[provider-budget] CAP EXCEEDED ${provider} month=${yearMonth} global=${reservation.global_count}/${globalCap} installation=${reservation.installation_count}/${cap}`,
+      );
+      return false;
+    }
+    const count = reservation.installation_count;
 
     // Light heads-up logging at 80% so the owner can see usage hot spots
     // before they hit a wall.
@@ -181,6 +247,6 @@ export async function checkProviderBudget(
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
     console.error(`[provider-budget] Unhandled error for ${provider}: ${msg}`);
-    return failOpen;
+    return false;
   }
 }

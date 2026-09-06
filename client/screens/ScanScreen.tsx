@@ -57,6 +57,7 @@ import {
   canUseFreeScan,
   getScanButtonAllowanceText,
 } from "@/constants/scan-limits";
+import { authenticatedFetch } from "@/lib/installation-auth";
 
 type ScanScreenRouteProp = RouteProp<MainTabParamList, "Home">;
 
@@ -72,7 +73,7 @@ async function uploadScanImage(
 ): Promise<string | null> {
   if (Platform.OS === "web") return null;
   try {
-    const resp = await fetch(
+    const resp = await authenticatedFetch(
       new URL("/api/scan-upload-url", getApiUrl()).toString(),
       {
         method: "POST",
@@ -323,7 +324,7 @@ export default function ScanScreen() {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 8000);
       try {
-        const res = await fetch(
+        const res = await authenticatedFetch(
           new URL(
             `/api/device-stats/${cachedDeviceId}`,
             getApiUrl(),
@@ -403,7 +404,7 @@ export default function ScanScreen() {
           const scanBody = uploadedUrl
             ? { imageUrl: uploadedUrl }
             : { imageBase64: `data:image/jpeg;base64,${photos[0].base64}` };
-          const lensResponse = await fetch(
+          const lensResponse = await authenticatedFetch(
             new URL("/api/scan-with-lens", getApiUrl()).toString(),
             {
               method: "POST",

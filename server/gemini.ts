@@ -1,5 +1,11 @@
 import { checkProviderBudget } from "./provider-budget";
 
+type GeminiBudgetChecker = (
+  provider: "gemini",
+  customerKey: string,
+  isPro: boolean,
+) => Promise<boolean>;
+
 interface GeminiPart {
   text: string;
 }
@@ -64,9 +70,10 @@ Output: Crocs Classic Clog`;
 
 export async function cleanQueryWithAI(
   rawQuery: string,
-  listingTitles?: string[],
-  customerKey?: string,
-  isPro?: boolean,
+  listingTitles: string[] | undefined,
+  customerKey: string,
+  isPro: boolean,
+  budgetChecker: GeminiBudgetChecker = checkProviderBudget,
 ): Promise<string | null> {
   const baseUrl = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL;
   const apiKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY;
@@ -76,16 +83,10 @@ export async function cleanQueryWithAI(
     return null;
   }
 
-  // P0-8: per-Pro-customer monthly budget cap.
-  // customerKey + isPro are optional for backward compatibility (callers
-  // that don't provide them get cap-checked as if they were a free user,
-  // which means the call always proceeds — same as before this change).
-  if (customerKey && isPro) {
-    const budgetOk = await checkProviderBudget("gemini", customerKey, isPro);
-    if (!budgetOk) {
-      console.log("AI query cleaning skipped: monthly cap reached");
-      return null;
-    }
+  const budgetOk = await budgetChecker("gemini", customerKey, isPro);
+  if (!budgetOk) {
+    console.log("AI query cleaning skipped: monthly cap reached");
+    return null;
   }
 
   const sanitizedTitles = Array.isArray(listingTitles)
@@ -198,8 +199,9 @@ async function fetchImageAsBase64(
 export async function identifyProductFromImageAndText(
   imageUrl: string,
   userDetails: string,
-  customerKey?: string,
-  isPro?: boolean,
+  customerKey: string,
+  isPro: boolean,
+  budgetChecker: GeminiBudgetChecker = checkProviderBudget,
 ): Promise<string | null> {
   const baseUrl = process.env.AI_INTEGRATIONS_GEMINI_BASE_URL;
   const apiKey = process.env.AI_INTEGRATIONS_GEMINI_API_KEY;
@@ -209,13 +211,10 @@ export async function identifyProductFromImageAndText(
     return null;
   }
 
-  // P0-8: per-Pro-customer monthly budget cap (same guard as cleanQueryWithAI).
-  if (customerKey && isPro) {
-    const budgetOk = await checkProviderBudget("gemini", customerKey, isPro);
-    if (!budgetOk) {
-      console.log("AI product identification skipped: monthly cap reached");
-      return null;
-    }
+  const budgetOk = await budgetChecker("gemini", customerKey, isPro);
+  if (!budgetOk) {
+    console.log("AI product identification skipped: monthly cap reached");
+    return null;
   }
 
   const details = (userDetails || "").replace(/\s+/g, " ").trim().slice(0, 500);

@@ -60,6 +60,7 @@ import {
 } from "@/lib/storage";
 import { PurchasePriceSheet } from "@/components/PurchasePriceSheet";
 import { ProCapReachedModal } from "@/components/ProCapReachedModal";
+import { authenticatedFetch } from "@/lib/installation-auth";
 
 function generateInventoryId(): string {
   return `inv_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -531,7 +532,7 @@ export default function SearchResultsScreen() {
       if (broad) body.broadSearch = true;
       if (!broad && listingTitles.length > 0)
         body.listingTitles = listingTitles;
-      const res = await fetch(url, {
+      const res = await authenticatedFetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -647,7 +648,7 @@ export default function SearchResultsScreen() {
       const url = new URL("/api/refine-scan", getApiUrl());
       const imageUrl = results.scannedImageUrl || undefined;
 
-      const res = await fetch(url, {
+      const res = await authenticatedFetch(url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
