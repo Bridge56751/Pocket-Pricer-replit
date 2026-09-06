@@ -17,6 +17,10 @@ import {
 import { cleanQueryWithAI, identifyProductFromImageAndText } from "./gemini";
 import { checkProviderBudget } from "./provider-budget";
 import { verifyProViaRevenueCat } from "./revenuecat";
+import {
+  isValidRevenueCatDeviceId,
+  RevenueCatConfirmationRateLimiter,
+} from "./revenuecat-confirmation";
 import { hasReachedFreeScanLimit } from "../shared/scan-limits";
 
 /**
@@ -62,6 +66,8 @@ const UPLOAD_URL_RATE_LIMIT_MAX = 20;
 const rateLimitMap = new Map<string, number[]>();
 const inventoryRateLimitMap = new Map<string, number[]>();
 const uploadUrlRateLimitMap = new Map<string, number[]>();
+const revenueCatConfirmationRateLimiter =
+  new RevenueCatConfirmationRateLimiter();
 
 function checkRateLimit(
   map: Map<string, number[]>,
@@ -588,7 +594,11 @@ async function searchShoppingByQuery(
   // P0-8: per-Pro-customer monthly budget cap.
   const budgetOk = await checkProviderBudget("searchapi", customerKey, isPro);
   if (!budgetOk) {
-    return { products: [], provider: "searchapi", error: "budget_cap_searchapi" };
+    return {
+      products: [],
+      provider: "searchapi",
+      error: "budget_cap_searchapi",
+    };
   }
 
   try {
@@ -608,7 +618,9 @@ async function searchShoppingByQuery(
     const elapsed = Date.now() - startTime;
 
     if (!response.ok) {
-      console.error(`[SearchAPI Shopping] HTTP ${response.status} (${elapsed}ms)`);
+      console.error(
+        `[SearchAPI Shopping] HTTP ${response.status} (${elapsed}ms)`,
+      );
       return {
         products: [],
         provider: "searchapi",
@@ -625,7 +637,8 @@ async function searchShoppingByQuery(
 
     const products: GoogleLensProduct[] = (data.shopping_results || []).map(
       (item, index) => {
-        const parsed = item.extracted_price == null ? parsePrice(item.price) : {};
+        const parsed =
+          item.extracted_price == null ? parsePrice(item.price) : {};
         const priceValue = item.extracted_price ?? parsed.value;
         return {
           position: item.position ?? index + 1,
@@ -1523,6 +1536,30 @@ const isProductLikeSource = (source: string) => {
 };
 
 export async function registerRoutes(app: Express): Promise<Server> {
+  app.post(
+    "/api/revenuecat/confirm-pro",
+    async (req: Request, res: Response) => {
+      const rawDeviceId = req.headers["x-device-id"];
+      const deviceId =
+        typeof rawDeviceId === "string" ? rawDeviceId.trim() : "";
+      if (!isValidRevenueCatDeviceId(deviceId)) {
+        return res.status(400).json({ error: "Device ID is required" });
+      }
+      if (revenueCatConfirmationRateLimiter.isLimited(deviceId)) {
+        res.setHeader("Retry-After", "60");
+        return res.status(429).json({
+          error: "Too many confirmation attempts. Please wait a moment.",
+        });
+      }
+
+      const isPro = await verifyProViaRevenueCat(deviceId, {
+        refreshNegative: true,
+      });
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({ isPro });
+    },
+  );
+
   initScanImagesBucket().catch((err) => {
     console.error("Failed to init scan-images bucket:", err?.message);
   });

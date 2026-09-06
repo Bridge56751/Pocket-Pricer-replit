@@ -79,6 +79,7 @@ export default function PaywallScreen() {
     restorePurchases,
     reloadOfferings,
     isPro,
+    isConfirmingPro,
     isReady: rcReady,
     purchasesAvailable,
     customerInfo,
@@ -91,7 +92,6 @@ export default function PaywallScreen() {
     null,
   );
   const chosenRef = useRef(false);
-  const wasProOnMount = useRef(isPro);
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const packagesLoading = !rcReady || packages.length === 0;
@@ -168,10 +168,6 @@ export default function PaywallScreen() {
     [navigation],
   );
 
-  useEffect(() => {
-    if (isPro && !wasProOnMount.current) navigateHome();
-  }, [isPro, navigateHome]);
-
   const handleRetry = async () => {
     setOfferingsTimedOut(false);
     timeoutRef.current = setTimeout(() => setOfferingsTimedOut(true), 12000);
@@ -211,8 +207,11 @@ export default function PaywallScreen() {
           });
         } catch {}
         navigateHome();
-      } else if (result.error && result.error !== "Purchase cancelled")
+      } else if (result.pending) {
+        Alert.alert("Confirming your Pro access", result.error);
+      } else if (!result.cancelled && result.error) {
         Alert.alert("Purchase Failed", result.error);
+      }
     } catch (error: any) {
       Alert.alert("Purchase Failed", error?.message || "Please try again.");
     } finally {
@@ -232,11 +231,14 @@ export default function PaywallScreen() {
     try {
       const result = await restorePurchases();
       if (result.success) navigateHome();
-      else
+      else if (result.pending) {
+        Alert.alert("Confirming your Pro access", result.error);
+      } else {
         Alert.alert(
-          "No Subscription Found",
-          result.error || "No active subscription found.",
+          "No Purchase Found",
+          result.error || "No active purchase found.",
         );
+      }
     } catch (error: any) {
       Alert.alert("Restore Failed", error?.message || "Please try again.");
     } finally {
@@ -273,9 +275,13 @@ export default function PaywallScreen() {
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="Close subscription options"
+            disabled={isLoading || isRestoring}
             onPress={() => navigation.goBack()}
             hitSlop={12}
-            style={styles.close}
+            style={[
+              styles.close,
+              (isLoading || isRestoring) && styles.disabled,
+            ]}
           >
             <Feather name="x" size={23} color="#073D2A" />
           </Pressable>
@@ -465,7 +471,13 @@ export default function PaywallScreen() {
         >
           <Pressable
             accessibilityRole="button"
-            accessibilityLabel={isPro ? "Switch plan" : "Continue to checkout"}
+            accessibilityLabel={
+              isConfirmingPro
+                ? "Confirming your Pro access"
+                : isPro
+                  ? "Switch plan"
+                  : "Continue to checkout"
+            }
             disabled={
               isLoading ||
               isRestoring ||
@@ -490,7 +502,14 @@ export default function PaywallScreen() {
               ]}
             >
               {isLoading ? (
-                <ActivityIndicator color="#FFF9E8" />
+                <>
+                  <ActivityIndicator color="#FFF9E8" />
+                  <Text style={styles.purchaseText}>
+                    {isConfirmingPro
+                      ? "Confirming your Pro access…"
+                      : "Opening secure checkout…"}
+                  </Text>
+                </>
               ) : (
                 <>
                   <Feather name="shield" size={18} color="#F8D96C" />
@@ -509,8 +528,10 @@ export default function PaywallScreen() {
             </LinearGradient>
           </Pressable>
           <Text style={styles.secure}>
-            <Feather name="lock" size={11} color="#638176" /> Secure,
-            store-managed checkout.
+            <Feather name="lock" size={11} color="#638176" />{" "}
+            {isConfirmingPro
+              ? "Checking your store receipt. Please keep this screen open."
+              : "Secure, store-managed checkout."}
           </Text>
           <View style={styles.footer}>
             <Pressable

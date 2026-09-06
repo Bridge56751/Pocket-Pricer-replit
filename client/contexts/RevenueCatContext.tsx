@@ -14,6 +14,11 @@ import Purchases, {
   CustomerInfo,
   LOG_LEVEL,
 } from "react-native-purchases";
+import { getApiUrl } from "@/lib/query-client";
+import {
+  confirmProEntitlement,
+  isCancelledPurchaseError,
+} from "@/lib/pro-entitlement-confirmation";
 
 const IOS_REVENUECAT_API_KEY = process.env.EXPO_PUBLIC_REVENUECAT_API_KEY || "";
 const ANDROID_REVENUECAT_API_KEY =
@@ -84,12 +89,20 @@ interface RevenueCatContextType {
   customerInfo: CustomerInfo | null;
   packages: PurchasesPackage[];
   isPro: boolean;
+  isConfirmingPro: boolean;
   offeringsDebug: string;
-  purchasePackage: (
-    pkg: PurchasesPackage,
-  ) => Promise<{ success: boolean; error?: string }>;
-  restorePurchases: () => Promise<{ success: boolean; error?: string }>;
-  refreshCustomerInfo: () => Promise<void>;
+  purchasePackage: (pkg: PurchasesPackage) => Promise<{
+    success: boolean;
+    pending?: boolean;
+    cancelled?: boolean;
+    error?: string;
+  }>;
+  restorePurchases: () => Promise<{
+    success: boolean;
+    pending?: boolean;
+    error?: string;
+  }>;
+  refreshCustomerInfo: () => Promise<boolean>;
   identifyUser: (userId: string) => Promise<void>;
   logout: () => Promise<void>;
   reloadOfferings: () => Promise<void>;
@@ -105,11 +118,13 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
   const [packages, setPackages] = useState<PurchasesPackage[]>([]);
   const [offeringsDebug, setOfferingsDebug] = useState<string>("");
   const [purchasesAvailable, setPurchasesAvailable] = useState(false);
+  const [isConfirmingPro, setIsConfirmingPro] = useState(false);
   const purchasesAvailableRef = React.useRef<boolean | null>(null);
   const offeringsRetryTimerRef = React.useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
   const offeringsRequestIdRef = React.useRef(0);
+  const entitlementConfirmationRef = React.useRef<AbortController | null>(null);
 
   useEffect(() => {
     initRevenueCat();
@@ -118,6 +133,7 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
       if (offeringsRetryTimerRef.current) {
         clearTimeout(offeringsRetryTimerRef.current);
       }
+      entitlementConfirmationRef.current?.abort();
     };
     // RevenueCat must initialize exactly once for this provider instance.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -332,9 +348,67 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
     return hasActiveProEntitlement(customerInfo);
   })();
 
+  const confirmProWithServer = async (
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    const deviceId = await getOrCreateDeviceId();
+    const response = await fetch(
+      new URL("/api/revenuecat/confirm-pro", getApiUrl()).toString(),
+      {
+        method: "POST",
+        headers: { "X-Device-Id": deviceId },
+        signal,
+      },
+    );
+    if (!response.ok) return false;
+    const result = (await response.json()) as { isPro?: boolean };
+    return result.isPro === true;
+  };
+
+  const confirmProAccess = async (
+    initialCustomerInfo: CustomerInfo,
+  ): Promise<{ confirmed: boolean; clientActive: boolean }> => {
+    entitlementConfirmationRef.current?.abort();
+    const controller = new AbortController();
+    entitlementConfirmationRef.current = controller;
+    setIsConfirmingPro(true);
+
+    try {
+      const result = await confirmProEntitlement({
+        initialCustomerInfo,
+        hasActiveEntitlement: hasActiveProEntitlement,
+        refreshCustomerInfo: async () => {
+          await Purchases.invalidateCustomerInfoCache();
+          const info = await Purchases.getCustomerInfo();
+          if (!controller.signal.aborted) setCustomerInfo(info);
+          return info;
+        },
+        confirmWithServer: () => confirmProWithServer(controller.signal),
+        signal: controller.signal,
+      });
+      if (!controller.signal.aborted && result.customerInfo) {
+        setCustomerInfo(result.customerInfo);
+      }
+      return {
+        confirmed: result.confirmed,
+        clientActive: hasActiveProEntitlement(result.customerInfo),
+      };
+    } finally {
+      if (entitlementConfirmationRef.current === controller) {
+        entitlementConfirmationRef.current = null;
+        if (!controller.signal.aborted) setIsConfirmingPro(false);
+      }
+    }
+  };
+
   const purchasePackage = async (
     pkg: PurchasesPackage,
-  ): Promise<{ success: boolean; error?: string }> => {
+  ): Promise<{
+    success: boolean;
+    pending?: boolean;
+    cancelled?: boolean;
+    error?: string;
+  }> => {
     try {
       if (purchasesAvailableRef.current !== true) {
         return {
@@ -349,19 +423,23 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
       const { customerInfo } = await Purchases.purchasePackage(pkg);
       setCustomerInfo(customerInfo);
 
-      const isNowPro = hasActiveProEntitlement(customerInfo);
-
-      if (isNowPro) {
+      const confirmation = await confirmProAccess(customerInfo);
+      if (confirmation.confirmed) {
         return { success: true };
-      } else {
+      }
+      return {
+        success: false,
+        pending: true,
+        error:
+          "Your purchase is complete, but the store is still confirming Pro access. We will keep your purchase safe—try Restore purchase in a moment if access does not appear.",
+      };
+    } catch (error: any) {
+      if (isCancelledPurchaseError(error)) {
         return {
           success: false,
-          error: "Purchase completed but subscription not activated",
+          cancelled: true,
+          error: "Purchase cancelled",
         };
-      }
-    } catch (error: any) {
-      if (error.userCancelled) {
-        return { success: false, error: "Purchase cancelled" };
       }
       return { success: false, error: error.message || "Purchase failed" };
     }
@@ -369,6 +447,7 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
 
   const restorePurchases = async (): Promise<{
     success: boolean;
+    pending?: boolean;
     error?: string;
   }> => {
     try {
@@ -385,26 +464,35 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
       const info = await Purchases.restorePurchases();
       setCustomerInfo(info);
 
-      const isNowPro = hasActiveProEntitlement(info);
-
-      if (isNowPro) {
+      const confirmation = await confirmProAccess(info);
+      if (confirmation.confirmed) {
         return { success: true };
-      } else {
-        return { success: false, error: "No active subscriptions found" };
       }
+      if (confirmation.clientActive) {
+        return {
+          success: false,
+          pending: true,
+          error:
+            "Your purchase was restored, but Pro access is still being confirmed. Please try again in a moment.",
+        };
+      }
+      return { success: false, error: "No active purchases found" };
     } catch (error: any) {
       return { success: false, error: error.message || "Restore failed" };
     }
   };
 
-  const refreshCustomerInfo = async () => {
+  const refreshCustomerInfo = async (): Promise<boolean> => {
     try {
-      if (purchasesAvailableRef.current !== true) return;
+      if (purchasesAvailableRef.current !== true) return false;
 
+      await Purchases.invalidateCustomerInfoCache();
       const info = await Purchases.getCustomerInfo();
       setCustomerInfo(info);
+      return hasActiveProEntitlement(info);
     } catch (error) {
       console.error("Failed to refresh customer info:", error);
+      return false;
     }
   };
 
@@ -430,6 +518,7 @@ export function RevenueCatProvider({ children }: { children: ReactNode }) {
         customerInfo,
         packages,
         isPro,
+        isConfirmingPro,
         offeringsDebug,
         purchasePackage,
         restorePurchases,

@@ -67,20 +67,9 @@ const cache = new LRUCache<string, boolean>({
   max: 10_000,
   ttl: POSITIVE_CACHE_TTL_MS,
 });
+const inFlightLookups = new Map<string, Promise<boolean>>();
 
-/**
- * Lookup the given device_id in RevenueCat and return whether it has
- * an active "Pocket Pricer Pro" entitlement.
- *
- * Cached for 5 minutes on success. Returns false (and caches for 30s)
- * on any failure mode — never throws to the caller.
- */
-export async function verifyProViaRevenueCat(
-  deviceId: string,
-): Promise<boolean> {
-  const cached = cache.get(deviceId);
-  if (cached !== undefined) return cached;
-
+async function fetchAndCacheProStatus(deviceId: string): Promise<boolean> {
   const apiKey = process.env.REVENUECAT_REST_SECRET;
   if (!apiKey) {
     // Misconfigured Replit Secrets. Log loudly so the operator notices,
@@ -102,16 +91,12 @@ export async function verifyProViaRevenueCat(
     );
 
     if (response.status === 404) {
-      // Unknown subscriber. Either a real free user (correct) OR a Pro
-      // holdout who hasn't updated past PR #2 yet (will be told to
-      // update via in-app paywall flow). Either way: not Pro right now.
-      cache.set(deviceId, false);
+      // A new subscriber alias or receipt may still be propagating.
+      cache.set(deviceId, false, { ttl: NEGATIVE_CACHE_TTL_MS });
       return false;
     }
 
     if (!response.ok) {
-      // RC API trouble (5xx, rate limit, etc.). Fail closed but cache
-      // for only 30s so we recover quickly when RC comes back.
       console.warn(
         `[rc] HTTP ${response.status} for ${deviceId.slice(0, 12)}…`,
       );
@@ -135,21 +120,51 @@ export async function verifyProViaRevenueCat(
         ? Date.parse(proEntitlement.expires_date)
         : null;
       // Lifetime entitlements (no expiry) are valid. Otherwise check the
-      // future date. NaN guard — if RC returns a malformed date, treat
-      // as not-Pro rather than panicking.
+      // future date. NaN guard — malformed dates fail closed.
       isPro =
         expiresAt === null ||
         (Number.isFinite(expiresAt) && expiresAt > Date.now());
     }
 
-    cache.set(deviceId, isPro);
+    cache.set(deviceId, isPro, {
+      ttl: isPro ? POSITIVE_CACHE_TTL_MS : NEGATIVE_CACHE_TTL_MS,
+    });
     return isPro;
   } catch (err) {
-    // Network error, timeout, or JSON parse error. Fail closed but
-    // cache for only 30s so we recover quickly.
     console.warn(`[rc] lookup failed for ${deviceId.slice(0, 12)}…:`, err);
     cache.set(deviceId, false, { ttl: NEGATIVE_CACHE_TTL_MS });
     return false;
+  }
+}
+
+/**
+ * Lookup the given device_id in RevenueCat and return whether it has
+ * an active "Pocket Pricer Pro" entitlement.
+ *
+ * Cached for 5 minutes on success. Returns false (and caches for 30s)
+ * on any failure mode — never throws to the caller.
+ */
+export async function verifyProViaRevenueCat(
+  deviceId: string,
+  options: { refreshNegative?: boolean } = {},
+): Promise<boolean> {
+  const cached = cache.get(deviceId);
+  if (cached !== undefined) {
+    if (!options.refreshNegative || cached) return cached;
+    cache.delete(deviceId);
+  }
+
+  const pendingLookup = inFlightLookups.get(deviceId);
+  if (pendingLookup) return pendingLookup;
+
+  const lookup = fetchAndCacheProStatus(deviceId);
+  inFlightLookups.set(deviceId, lookup);
+  try {
+    return await lookup;
+  } finally {
+    if (inFlightLookups.get(deviceId) === lookup) {
+      inFlightLookups.delete(deviceId);
+    }
   }
 }
 
@@ -158,4 +173,5 @@ export async function verifyProViaRevenueCat(
  */
 export function __clearProCache(): void {
   cache.clear();
+  inFlightLookups.clear();
 }

@@ -112,7 +112,7 @@ function CameraTabButton({ onCameraPress }: { onCameraPress: () => void }) {
 
 export default function MainTabNavigator({ navigation }: any) {
   const { theme } = useDesignTokens();
-  const { isPro, isReady: rcReady } = useRevenueCat();
+  const { isPro, isReady: rcReady, refreshCustomerInfo } = useRevenueCat();
   const { getScansUsed } = useAuth();
   const insets = useSafeAreaInsets();
   const androidBottomInset = Platform.OS === "android" ? insets.bottom : 0;
@@ -124,8 +124,11 @@ export default function MainTabNavigator({ navigation }: any) {
     if (rcReady && !isPro) {
       const scansUsed = await getScansUsed();
       if (!canUseFreeScan(scansUsed, isPro)) {
-        navigation.navigate("Paywall");
-        return;
+        const refreshedIsPro = await refreshCustomerInfo();
+        if (!refreshedIsPro) {
+          navigation.navigate("Paywall");
+          return;
+        }
       }
     }
     navigation.navigate("MainTabs", { screen: "Home" });

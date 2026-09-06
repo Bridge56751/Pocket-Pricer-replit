@@ -253,7 +253,7 @@ export default function ScanScreen() {
     setScansUsed: persistScansUsed,
     incrementScans,
   } = useAuth();
-  const { isPro, isReady: rcReady } = useRevenueCat();
+  const { isPro, isReady: rcReady, refreshCustomerInfo } = useRevenueCat();
   const queryClient = useQueryClient();
   const tabBarFadeHandler = useTabBarFadeOnScroll();
   const { opacity: tabBarOpacity } = useTabBarVisibility();
@@ -363,14 +363,18 @@ export default function ScanScreen() {
       setAnalyzingProgress(SCAN_STEPS[0].label);
 
       try {
-        if (rcReady && !isPro) {
+        let requestIsPro = isPro;
+        if (rcReady && !requestIsPro) {
           const scansUsed = await getScansUsed();
-          if (!canUseFreeScan(scansUsed, isPro)) {
-            setIsAnalyzing(false);
-            setAnalyzingProgress("");
-            processingRef.current = false;
-            navigation.navigate("Paywall");
-            return;
+          if (!canUseFreeScan(scansUsed, requestIsPro)) {
+            requestIsPro = await refreshCustomerInfo();
+            if (!requestIsPro) {
+              setIsAnalyzing(false);
+              setAnalyzingProgress("");
+              processingRef.current = false;
+              navigation.navigate("Paywall");
+              return;
+            }
           }
         }
 
@@ -389,7 +393,7 @@ export default function ScanScreen() {
           const scanHeaders: Record<string, string> = {
             "Content-Type": "application/json",
             "X-Device-Id": deviceId,
-            "X-Is-Pro": isPro ? "true" : "false",
+            "X-Is-Pro": requestIsPro ? "true" : "false",
           };
           // Upload the image straight to Supabase Storage and send only the
           // URL. Large base64 POST bodies are rejected by the deployment edge
@@ -507,7 +511,7 @@ export default function ScanScreen() {
         processingRef.current = false;
 
         let newScanCount = 0;
-        if (!isPro) {
+        if (!requestIsPro) {
           const serverCount = results.totalScans;
           if (typeof serverCount === "number" && serverCount > 0) {
             await persistScansUsed(serverCount);
@@ -611,6 +615,7 @@ export default function ScanScreen() {
       navigation,
       rcReady,
       isPro,
+      refreshCustomerInfo,
       getScansUsed,
       persistScansUsed,
       incrementScans,
@@ -640,9 +645,10 @@ export default function ScanScreen() {
     const count = await getScansUsed();
     setScansUsed(count);
     if (!canUseFreeScan(count, isPro)) {
-      navigation.navigate("Paywall");
+      const refreshedIsPro = await refreshCustomerInfo();
+      if (!refreshedIsPro) navigation.navigate("Paywall");
     }
-  }, [rcReady, isPro, getScansUsed, navigation]);
+  }, [rcReady, isPro, getScansUsed, navigation, refreshCustomerInfo]);
 
   useFocusEffect(
     useCallback(() => {
@@ -662,8 +668,11 @@ export default function ScanScreen() {
     if (rcReady && !isPro) {
       const scansUsed = await getScansUsed();
       if (!canUseFreeScan(scansUsed, isPro)) {
-        navigation.navigate("Paywall");
-        return;
+        const refreshedIsPro = await refreshCustomerInfo();
+        if (!refreshedIsPro) {
+          navigation.navigate("Paywall");
+          return;
+        }
       }
     }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
