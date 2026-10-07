@@ -43,7 +43,7 @@
 - Both limits are reserved in one database transaction. A request already over its installation cap does not consume shared global quota.
 - Provider-budget storage errors fail closed.
 - Existing request rate limits remain in place, and the cleanup timer no longer keeps test or server processes alive.
-- The lifetime free allowance remains ten scans and is still enforced server-side.
+- The lifetime free allowance is two scans and is enforced server-side.
 - Pro status continues to be verified against RevenueCat by the backend.
 
 ### Other hardening
