@@ -10,15 +10,15 @@ import {
 } from "./scan-limits";
 
 test("a new free user receives the full shared allowance", () => {
-  assert.equal(FREE_SCAN_LIMIT, 2);
+  assert.equal(FREE_SCAN_LIMIT, 10);
   assert.equal(canUseFreeScan(0, false), true);
   assert.equal(getFreeScansRemaining(0), FREE_SCAN_LIMIT);
-  assert.equal(getScanButtonAllowanceText(0), "2 scans left");
-  assert.equal(getProfileAllowanceText(0), "2 free scans remaining");
+  assert.equal(getScanButtonAllowanceText(0), "10 scans left");
+  assert.equal(getProfileAllowanceText(0), "10 free scans remaining");
 });
 
 test("a partially used free allowance gates and messages consistently", () => {
-  const scansUsed = 1;
+  const scansUsed = 9;
 
   assert.equal(canUseFreeScan(scansUsed, false), true);
   assert.equal(getFreeScansRemaining(scansUsed), 1);
@@ -43,7 +43,7 @@ test("camera and library entry paths use the same boundary", () => {
   }
 });
 
-test("the 2-scan boundary shows no remaining scans", () => {
+test("the 10-scan boundary shows no remaining scans", () => {
   assert.equal(getFreeScansRemaining(FREE_SCAN_LIMIT), 0);
   assert.equal(getScanButtonAllowanceText(FREE_SCAN_LIMIT), "0 scans left");
   assert.equal(
@@ -52,10 +52,17 @@ test("the 2-scan boundary shows no remaining scans", () => {
   );
 });
 
-test("existing users above the new limit have no remaining free scans", () => {
-  assert.equal(canUseFreeScan(4, false), false);
-  assert.equal(getFreeScansRemaining(4), 0);
-  assert.equal(getProfileAllowanceText(4), "You've used all your free scans");
+test("existing users with two scans used have eight remaining", () => {
+  assert.equal(canUseFreeScan(2, false), true);
+  assert.equal(getFreeScansRemaining(2), 8);
+  assert.equal(getScanButtonAllowanceText(2), "8 scans left");
+  assert.equal(getProfileAllowanceText(2), "8 free scans remaining");
+});
+
+test("users above the restored limit have no remaining free scans", () => {
+  assert.equal(canUseFreeScan(11, false), false);
+  assert.equal(getFreeScansRemaining(11), 0);
+  assert.equal(getProfileAllowanceText(11), "You've used all your free scans");
 });
 
 test("a Pro user is never blocked by the free allowance", () => {
