@@ -564,7 +564,7 @@ export default function ScanScreen() {
           })();
         }
 
-        if (newScanCount >= 5 && Platform.OS !== "web") {
+        if (newScanCount >= 3 && Platform.OS !== "web") {
           (async () => {
             try {
               const alreadyPrompted = await AsyncStorage.getItem(
