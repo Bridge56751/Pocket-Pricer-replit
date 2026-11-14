@@ -1,3 +1,4 @@
+- [Sales data source policy](sales-data-source-policy.md) — user requires Soldgraph exclusively for sales data, without changing product-scan providers.
 - [Free allowance rationale](free-allowance-rationale.md) — preserve enough trial usage for people reviewing the app; avoid reducing the allowance without explicit direction.
 - [RevenueCat Pro-verify flag](revenuecat-pro-verify-flag.md) — never enable VERIFY_PRO_VIA_RC before client device_id aliasing is adopted; fail-closed 404s brick all paying users.
 - [Edge drops large POST bodies](edge-large-post-body-rejection.md) — prod-only "received: 0" aborts = Replit edge rejecting large POST bodies; fix by client-direct-upload (Supabase signed URL) + tiny URL body, not keep-alive timeouts.

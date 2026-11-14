@@ -503,12 +503,8 @@ export default function SearchResultsScreen() {
     setEbaySoldLoading(true);
     setEbaySoldError(null);
     const ebayController = new AbortController();
-    // Server worst-case: AI cleaning 10s + initial waterfall up to ~30s
-    // (SearchAPI 12s timeout, then SerpAPI fallback 18s timeout) + the
-    // auto-broaden waterfall when strict returned zero, which adds another
-    // ~30s in the worst case. Best/typical case is much faster: SearchAPI
-    // returns priced results in 1-2s and SerpAPI is never called.
-    // Keep the 50s ceiling — most real requests finish in well under 5s.
+    // Soldgraph gets 20s per search including job polling. A true empty
+    // result may trigger one broadened search; retain the 50s client ceiling.
     const ebayTimeoutId = setTimeout(() => ebayController.abort(), 50000);
     try {
       const productName = results.productInfo?.name || results.query;
@@ -562,7 +558,7 @@ export default function SearchResultsScreen() {
         return;
       }
 
-      // Service-level failure (SearchAPI failed twice) — surface a retry
+      // Soldgraph service failure — surface a retry
       // affordance instead of a fake "no results" empty state.
       if (raw.serviceError) {
         setEbaySoldError(
@@ -572,6 +568,7 @@ export default function SearchResultsScreen() {
       }
 
       const data: EbaySoldData = {
+        provider: raw.provider === "soldgraph" ? "soldgraph" : undefined,
         avgSoldPrice: Number(raw.avgSoldPrice) || 0,
         medianSoldPrice: Number(raw.medianSoldPrice) || 0,
         lowPrice: Number(raw.lowPrice) || 0,
@@ -673,9 +670,7 @@ export default function SearchResultsScreen() {
       }
 
       if (raw.serviceError) {
-        setRefineError(
-          "Couldn't reach our pricing service. Please try again.",
-        );
+        setRefineError("Couldn't reach our pricing service. Please try again.");
         return;
       }
 
@@ -1638,6 +1633,18 @@ export default function SearchResultsScreen() {
                         {(ebaySoldData.totalSold || 0).toLocaleString()} sold{" "}
                         {ebaySoldData.totalSold === 1 ? "match" : "matches"}
                       </Text>
+                      {ebaySoldData.provider === "soldgraph" ? (
+                        <Text
+                          style={[
+                            styles.ebaySoldSummarySubtitle,
+                            { color: theme.colors.mutedForeground },
+                          ]}
+                        >
+                          Sales sample via Soldgraph. Undisclosed Best Offers
+                          and price ranges excluded; not a complete sales
+                          history.
+                        </Text>
+                      ) : null}
 
                       <View style={styles.ebaySoldStatsRow}>
                         <View style={styles.ebaySoldStat}>
@@ -1759,7 +1766,9 @@ export default function SearchResultsScreen() {
                             { color: theme.colors.mutedForeground },
                           ]}
                         >
-                          Avg sold per month
+                          {ebaySoldData.provider === "soldgraph"
+                            ? "Sample-based monthly estimate"
+                            : "Avg sold per month"}
                         </Text>
                         <Text
                           style={[
@@ -1954,6 +1963,17 @@ export default function SearchResultsScreen() {
                         {broadSoldData.totalSold === 1 ? "listing" : "listings"}{" "}
                         found
                       </Text>
+                      {broadSoldData.provider === "soldgraph" ? (
+                        <Text
+                          style={[
+                            styles.ebaySoldSummarySubtitle,
+                            { color: theme.colors.mutedForeground },
+                          ]}
+                        >
+                          Sales sample via Soldgraph. Undisclosed Best Offers
+                          and price ranges excluded.
+                        </Text>
+                      ) : null}
 
                       <View style={styles.ebaySoldStatsRow}>
                         <View style={styles.ebaySoldStat}>
@@ -2389,81 +2409,82 @@ export default function SearchResultsScreen() {
           style={styles.refineKav}
           behavior={Platform.OS === "ios" ? "padding" : undefined}
         >
-        <Pressable
-          style={styles.refineBackdrop}
-          onPress={() => {
-            if (!refineLoading) {
-              Keyboard.dismiss();
-              setRefineModalVisible(false);
-            }
-          }}
-        >
           <Pressable
-            style={styles.refineCard}
-            onPress={() => Keyboard.dismiss()}
+            style={styles.refineBackdrop}
+            onPress={() => {
+              if (!refineLoading) {
+                Keyboard.dismiss();
+                setRefineModalVisible(false);
+              }
+            }}
           >
-            <Text style={styles.refineTitle}>Add details</Text>
-            <Text style={styles.refineSubtitle}>
-              Tell us what this item actually is and we'll research it again — for
-              free. Your photo is used too.
-            </Text>
+            <Pressable
+              style={styles.refineCard}
+              onPress={() => Keyboard.dismiss()}
+            >
+              <Text style={styles.refineTitle}>Add details</Text>
+              <Text style={styles.refineSubtitle}>
+                Tell us what this item actually is and we'll research it again —
+                for free. Your photo is used too.
+              </Text>
 
-            <TextInput
-              style={styles.refineInput}
-              value={refineText}
-              onChangeText={(t) => {
-                setRefineText(t);
-                if (refineError) setRefineError(null);
-              }}
-              placeholder="e.g. Nike Air Max 90, size 10, white"
-              placeholderTextColor="#9CA3AF"
-              multiline
-              maxLength={500}
-              editable={!refineLoading}
-              autoFocus
-              testID="input-refine-details"
-            />
+              <TextInput
+                style={styles.refineInput}
+                value={refineText}
+                onChangeText={(t) => {
+                  setRefineText(t);
+                  if (refineError) setRefineError(null);
+                }}
+                placeholder="e.g. Nike Air Max 90, size 10, white"
+                placeholderTextColor="#9CA3AF"
+                multiline
+                maxLength={500}
+                editable={!refineLoading}
+                autoFocus
+                testID="input-refine-details"
+              />
 
-            {refineError ? (
-              <Text style={styles.refineErrorText}>{refineError}</Text>
-            ) : null}
+              {refineError ? (
+                <Text style={styles.refineErrorText}>{refineError}</Text>
+              ) : null}
 
-            {refineLoading ? (
-              <View style={styles.refineLoadingRow}>
-                <ActivityIndicator color="#047857" />
-                <Text style={styles.refineLoadingText}>Researching…</Text>
-              </View>
-            ) : (
-              <View style={styles.refineButtonRow}>
-                <Pressable
-                  style={({ pressed }) => [
-                    styles.refineCancelBtn,
-                    pressed && { opacity: 0.6 },
-                  ]}
-                  onPress={() => {
-                    Keyboard.dismiss();
-                    setRefineModalVisible(false);
-                  }}
-                  testID="button-refine-cancel"
-                >
-                  <Text style={styles.refineCancelText}>Cancel</Text>
-                </Pressable>
-                <Pressable
-                  style={({ pressed }) => [
-                    styles.refineSubmitBtn,
-                    refineText.trim().length === 0 && styles.refineSubmitDisabled,
-                    pressed && { opacity: 0.85 },
-                  ]}
-                  onPress={handleRefineSubmit}
-                  disabled={refineText.trim().length === 0}
-                  testID="button-refine-submit"
-                >
-                  <Text style={styles.refineSubmitText}>Re-research</Text>
-                </Pressable>
-              </View>
-            )}
+              {refineLoading ? (
+                <View style={styles.refineLoadingRow}>
+                  <ActivityIndicator color="#047857" />
+                  <Text style={styles.refineLoadingText}>Researching…</Text>
+                </View>
+              ) : (
+                <View style={styles.refineButtonRow}>
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.refineCancelBtn,
+                      pressed && { opacity: 0.6 },
+                    ]}
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setRefineModalVisible(false);
+                    }}
+                    testID="button-refine-cancel"
+                  >
+                    <Text style={styles.refineCancelText}>Cancel</Text>
+                  </Pressable>
+                  <Pressable
+                    style={({ pressed }) => [
+                      styles.refineSubmitBtn,
+                      refineText.trim().length === 0 &&
+                        styles.refineSubmitDisabled,
+                      pressed && { opacity: 0.85 },
+                    ]}
+                    onPress={handleRefineSubmit}
+                    disabled={refineText.trim().length === 0}
+                    testID="button-refine-submit"
+                  >
+                    <Text style={styles.refineSubmitText}>Re-research</Text>
+                  </Pressable>
+                </View>
+              )}
+            </Pressable>
           </Pressable>
-        </Pressable>
         </KeyboardAvoidingView>
       </Modal>
 

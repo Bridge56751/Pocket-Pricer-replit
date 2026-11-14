@@ -48,7 +48,12 @@
 
 import { supabase } from "./supabase";
 
-export type ProviderName = "searchapi" | "serpapi" | "scrapingdog" | "gemini";
+export type ProviderName =
+  | "searchapi"
+  | "serpapi"
+  | "scrapingdog"
+  | "gemini"
+  | "soldgraph";
 
 // Per-Pro-installation monthly call caps. From the project owner's spec
 // (2026-04-30): 1000 SearchAPI, 100 SerpAPI, 1000 ScrapingDog per Pro
@@ -59,6 +64,7 @@ export type ProviderName = "searchapi" | "serpapi" | "scrapingdog" | "gemini";
 // All of these are env-overridable so the owner can tune in prod without a
 // code change. Defaults match the spec.
 const DEFAULT_PER_PRO_CAPS: Record<ProviderName, number> = {
+  soldgraph: 100,
   searchapi: 1000,
   serpapi: 100,
   scrapingdog: 1000,
@@ -69,6 +75,7 @@ const DEFAULT_PER_PRO_CAPS: Record<ProviderName, number> = {
 // legitimate corrections, while preventing the correction endpoint from
 // becoming an unmetered paid-provider relay.
 const DEFAULT_PER_FREE_CAPS: Record<ProviderName, number> = {
+  soldgraph: 20,
   searchapi: 50,
   serpapi: 20,
   scrapingdog: 50,
@@ -78,6 +85,7 @@ const DEFAULT_PER_FREE_CAPS: Record<ProviderName, number> = {
 // Per-provider project ceilings. These leave room for normal aggregate usage
 // while containing a runaway rollout or installation-ID rotation attack.
 const DEFAULT_GLOBAL_CAPS: Record<ProviderName, number> = {
+  soldgraph: 2000,
   searchapi: 10000,
   serpapi: 2000,
   scrapingdog: 10000,
@@ -87,6 +95,7 @@ const DEFAULT_GLOBAL_CAPS: Record<ProviderName, number> = {
 // Static env-var map so eslint's no-process-env-dynamic-access rule is happy
 // AND so it's grep-able which env vars exist.
 const ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
+  soldgraph: process.env.PRO_CAP_SOLDGRAPH,
   searchapi: process.env.PRO_CAP_SEARCHAPI,
   serpapi: process.env.PRO_CAP_SERPAPI,
   scrapingdog: process.env.PRO_CAP_SCRAPINGDOG,
@@ -94,6 +103,7 @@ const ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
 };
 
 const FREE_ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
+  soldgraph: process.env.FREE_CAP_SOLDGRAPH,
   searchapi: process.env.FREE_CAP_SEARCHAPI,
   serpapi: process.env.FREE_CAP_SERPAPI,
   scrapingdog: process.env.FREE_CAP_SCRAPINGDOG,
@@ -101,6 +111,7 @@ const FREE_ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
 };
 
 const GLOBAL_ENV_OVERRIDES: Record<ProviderName, string | undefined> = {
+  soldgraph: process.env.GLOBAL_CAP_SOLDGRAPH,
   searchapi: process.env.GLOBAL_CAP_SEARCHAPI,
   serpapi: process.env.GLOBAL_CAP_SERPAPI,
   scrapingdog: process.env.GLOBAL_CAP_SCRAPINGDOG,

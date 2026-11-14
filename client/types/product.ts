@@ -92,6 +92,7 @@ export interface RateLimitInfo {
 }
 
 export interface EbaySoldData {
+  provider?: "soldgraph";
   avgSoldPrice: number;
   medianSoldPrice: number;
   lowPrice: number;

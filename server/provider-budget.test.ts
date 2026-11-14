@@ -84,3 +84,25 @@ test("provider reservation fails closed for errors and malformed results", async
     false,
   );
 });
+
+test("Soldgraph has its own durable budget separate from scan providers", async () => {
+  const calls: Record<string, unknown>[] = [];
+  assert.equal(
+    await checkProviderBudget(
+      "soldgraph",
+      "owner",
+      true,
+      async (_name, args) => {
+        calls.push(args);
+        return {
+          data: { allowed: true, global_count: 1, installation_count: 1 },
+          error: null,
+        };
+      },
+    ),
+    true,
+  );
+  assert.equal(calls[0].p_provider, "soldgraph");
+  assert.equal(calls[0].p_installation_cap, 100);
+  assert.equal(calls[0].p_global_cap, 2000);
+});

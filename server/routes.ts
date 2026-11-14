@@ -15,8 +15,9 @@ import {
   pruneDeviceScanImages,
   deviceOwnsScanImage,
 } from "./supabase";
-import { cleanQueryWithAI, identifyProductFromImageAndText } from "./gemini";
+import { identifyProductFromImageAndText } from "./gemini";
 import { checkProviderBudget } from "./provider-budget";
+import { searchSoldgraph } from "./soldgraph";
 import { verifyProViaRevenueCat } from "./revenuecat";
 import {
   isValidRevenueCatDeviceId,
@@ -974,270 +975,19 @@ type EbaySearchAttempt =
   | { ok: true; data: EbayApiData }
   | { ok: false; reason: string };
 
-async function runEbaySearchAttempt(
-  apiKey: string,
-  cleanQuery: string,
-  customerKey: string,
-  isPro: boolean,
-): Promise<EbaySearchAttempt> {
-  // P0-8: per-installation monthly budget cap.
-  const budgetOk = await checkProviderBudget("searchapi", customerKey, isPro);
-  if (!budgetOk) {
-    return { ok: false, reason: "budget_cap_searchapi" };
-  }
-
-  try {
-    const params = new URLSearchParams({
-      engine: "ebay_search",
-      q: cleanQuery,
-      filters: "sold_listings",
-      api_key: apiKey,
-    });
-    const response = await fetch(
-      `https://www.searchapi.io/api/v1/search?${params.toString()}`,
-      { signal: AbortSignal.timeout(12000) },
-    );
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      return {
-        ok: false,
-        reason: `http_${response.status}${text ? `: ${text.slice(0, 120).replace(/\s+/g, " ")}` : ""}`,
-      };
-    }
-    const data = (await response.json()) as EbayApiData;
-    if (data.error) {
-      return {
-        ok: false,
-        reason: `api_error: ${String(data.error).slice(0, 200)}`,
-      };
-    }
-    return { ok: true, data };
-  } catch (err: unknown) {
-    const name = (err as { name?: string } | null)?.name;
-    if (name === "TimeoutError" || name === "AbortError") {
-      return { ok: false, reason: "timeout_12s" };
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    return { ok: false, reason: `fetch_error: ${message.slice(0, 200)}` };
-  }
-}
-
-// --- SerpAPI fallback (used when SearchAPI fails) -------------------------
-// SerpAPI's eBay engine returns a similar but not identical shape. We
-// normalize it into our EbayApiData type so parseEbayResults can consume it
-// without changes.
-
-interface SerpApiEbayResult {
-  title?: string;
-  price?: string | { raw?: string; extracted?: number };
-  extracted_price?: number;
-  condition?: string | { type?: string };
-  shipping?:
-    | string
-    | { raw?: string; extracted?: number; extracted_cost?: number };
-  shipping_cost?: number;
-  extracted_shipping_cost?: number;
-  link?: string;
-  thumbnail?: string;
-  sold_date?: string;
-  date?: string;
-  id?: string;
-}
-
-interface SerpApiEbayResponse {
-  organic_results?: SerpApiEbayResult[];
-  search_information?: { total_results?: number };
-  error?: string;
-}
-
-async function runEbaySerpApiAttempt(
-  apiKey: string,
-  cleanQuery: string,
-  customerKey: string,
-  isPro: boolean,
-): Promise<EbaySearchAttempt> {
-  // P0-8: per-installation monthly budget cap.
-  const budgetOk = await checkProviderBudget("serpapi", customerKey, isPro);
-  if (!budgetOk) {
-    return { ok: false, reason: "budget_cap_serpapi" };
-  }
-
-  try {
-    const params = new URLSearchParams({
-      engine: "ebay",
-      _nkw: cleanQuery,
-      LH_Sold: "1",
-      LH_Complete: "1",
-      api_key: apiKey,
-    });
-    // SerpAPI scrapes eBay live, so cold queries can be slow. Cached
-    // queries return in <1s. Give it more headroom than SearchAPI.
-    const response = await fetch(
-      `https://serpapi.com/search.json?${params.toString()}`,
-      { signal: AbortSignal.timeout(18000) },
-    );
-    if (!response.ok) {
-      const text = await response.text().catch(() => "");
-      return {
-        ok: false,
-        reason: `serpapi_http_${response.status}${text ? `: ${text.slice(0, 120).replace(/\s+/g, " ")}` : ""}`,
-      };
-    }
-    const raw = (await response.json()) as SerpApiEbayResponse;
-    if (raw.error) {
-      return {
-        ok: false,
-        reason: `serpapi_error: ${String(raw.error).slice(0, 200)}`,
-      };
-    }
-
-    const organicResults = Array.isArray(raw.organic_results)
-      ? raw.organic_results
-      : [];
-
-    // Last-resort: pull a number out of a price string like "$267.54" or
-    // "+$1,299.00 / Best Offer" so we don't drop valid listings just because
-    // SerpAPI changed its extracted-numeric field name.
-    const parsePriceString = (s: string | undefined): number => {
-      if (typeof s !== "string") return 0;
-      const match = s.replace(/,/g, "").match(/(\d+(?:\.\d+)?)/);
-      if (!match) return 0;
-      const n = parseFloat(match[1]);
-      return Number.isFinite(n) && n > 0 ? n : 0;
-    };
-
-    const normalized: EbayApiResult[] = organicResults.map((r, idx) => {
-      const priceStrCandidate =
-        typeof r.price === "string"
-          ? r.price
-          : typeof r.price === "object" &&
-              r.price !== null &&
-              typeof r.price.raw === "string"
-            ? r.price.raw
-            : "";
-      const extractedPrice =
-        typeof r.extracted_price === "number" && r.extracted_price > 0
-          ? r.extracted_price
-          : typeof r.price === "object" &&
-              r.price !== null &&
-              typeof r.price.extracted === "number" &&
-              r.price.extracted > 0
-            ? r.price.extracted
-            : parsePriceString(priceStrCandidate);
-      const priceStr =
-        typeof r.price === "string"
-          ? r.price
-          : typeof r.price === "object" &&
-              r.price !== null &&
-              typeof r.price.raw === "string"
-            ? r.price.raw
-            : extractedPrice > 0
-              ? `$${extractedPrice.toFixed(2)}`
-              : "";
-      const conditionStr =
-        typeof r.condition === "string"
-          ? r.condition
-          : typeof r.condition === "object" &&
-              r.condition !== null &&
-              typeof r.condition.type === "string"
-            ? r.condition.type
-            : undefined;
-      const extractedShipping =
-        typeof r.extracted_shipping_cost === "number"
-          ? r.extracted_shipping_cost
-          : typeof r.shipping_cost === "number"
-            ? r.shipping_cost
-            : typeof r.shipping === "object" && r.shipping !== null
-              ? typeof r.shipping.extracted === "number"
-                ? r.shipping.extracted
-                : typeof r.shipping.extracted_cost === "number"
-                  ? r.shipping.extracted_cost
-                  : 0
-              : 0;
-      // Shipping display logic:
-      // - String form: trust it as-is.
-      // - Object with raw: use the raw string verbatim (don't invent values).
-      // - Object without raw: only synthesize a string when we have a real
-      //   parsed cost. If shipping is present but unparseable, return ""
-      //   rather than misleading the user with "Free shipping".
-      // - Field absent entirely: keep the legacy "Free shipping" default.
-      const shippingStr =
-        typeof r.shipping === "string"
-          ? r.shipping
-          : typeof r.shipping === "object" && r.shipping !== null
-            ? typeof r.shipping.raw === "string"
-              ? r.shipping.raw
-              : extractedShipping > 0
-                ? `$${extractedShipping.toFixed(2)} shipping`
-                : ""
-            : extractedShipping > 0
-              ? `$${extractedShipping.toFixed(2)} shipping`
-              : "Free shipping";
-
-      return {
-        position: idx + 1,
-        item_id: r.id,
-        title: r.title,
-        price: priceStr,
-        extracted_price: extractedPrice,
-        condition: conditionStr,
-        shipping: shippingStr,
-        extracted_shipping: extractedShipping,
-        link: r.link,
-        thumbnail: r.thumbnail,
-        sold_date: r.sold_date || r.date,
-      };
-    });
-
-    return {
-      ok: true,
-      data: {
-        organic_results: normalized,
-        search_information: raw.search_information,
-      },
-    };
-  } catch (err: unknown) {
-    const name = (err as { name?: string } | null)?.name;
-    if (name === "TimeoutError" || name === "AbortError") {
-      return { ok: false, reason: "serpapi_timeout_18s" };
-    }
-    const message = err instanceof Error ? err.message : String(err);
-    return {
-      ok: false,
-      reason: `serpapi_fetch_error: ${message.slice(0, 200)}`,
-    };
-  }
-}
-
-// --- SearchAPI-first waterfall --------------------------------------------
-// Try SearchAPI first; only fall back to SerpAPI when SearchAPI either
-// fails outright (timeout, HTTP error, fetch error) or returns zero usable
-// priced results. SearchAPI is the preferred primary because it returns
-// pre-parsed JSON directly from eBay in ~1-2s; SerpAPI is the safety net
-// for the rare windows when SearchAPI is degraded.
-//
-// Hard cap stays at 2 external calls per query (1 if SearchAPI succeeds).
-// Auto-broaden adds 2 more calls (a second waterfall), only on the
-// strict-zero path. Maximum 4 external calls per request.
-// Worst-case wall clock per waterfall: ~30s (SearchAPI 12s + SerpAPI 18s).
-
-// eBay-cascade-local provider name (only the two providers that participate
-// in the eBay sold-search waterfall). The Lens scan path uses a wider set
-// (scrapingdog + searchapi via server/provider-budget.ts), and that wider
-// set is what we look up displayed caps for.
-type EbayProviderName = "serpapi" | "searchapi";
+// Soldgraph is the only sales-data provider, including broadened searches.
+type EbayProviderName = "soldgraph";
 
 // Wider provider set, including the Lens scan providers. Must stay in sync
 // with server/provider-budget.ts -> ProviderName so getDisplayedCap below
 // has a default for every provider that can ever appear in a budget_cap_*
 // reason string.
-type DisplayedProviderName = "serpapi" | "searchapi" | "scrapingdog" | "gemini";
+type DisplayedProviderName = "serpapi" | "searchapi" | "scrapingdog" | "gemini" | "soldgraph";
 
 interface EbayCascadeOutcome {
   data: EbayApiData | null;
   via: EbayProviderName | null;
-  serpReason: string;
-  searchReason: string;
+  reason: string;
 }
 
 const countUsablePricedResults = (a: EbaySearchAttempt): number => {
@@ -1253,61 +1003,22 @@ const countUsablePricedResults = (a: EbaySearchAttempt): number => {
 const describeAttempt = (a: EbaySearchAttempt): string =>
   a.ok ? `ok_${countUsablePricedResults(a)}` : a.reason;
 
-async function runEbayWaterfall(
-  searchApiKey: string,
-  serpApiKey: string | undefined,
+async function runSoldgraphSales(
   query: string,
   customerKey: string,
   isPro: boolean,
 ): Promise<EbayCascadeOutcome> {
-  // Step 1: SearchAPI (priority).
-  const searchAttempt = await runEbaySearchAttempt(
-    searchApiKey,
-    query,
-    customerKey,
-    isPro,
-  );
-  if (countUsablePricedResults(searchAttempt) > 0) {
-    return {
-      data: searchAttempt.ok ? searchAttempt.data : null,
-      via: "searchapi",
-      serpReason: "skipped_searchapi_won",
-      searchReason: describeAttempt(searchAttempt),
-    };
-  }
-
-  // Step 2: SearchAPI didn't yield usable results — try SerpAPI as fallback.
-  const serpAttempt: EbaySearchAttempt = serpApiKey
-    ? await runEbaySerpApiAttempt(serpApiKey, query, customerKey, isPro)
-    : { ok: false, reason: "no_serpapi_key" };
-
-  if (countUsablePricedResults(serpAttempt) > 0) {
-    return {
-      data: serpAttempt.ok ? serpAttempt.data : null,
-      via: "serpapi",
-      serpReason: describeAttempt(serpAttempt),
-      searchReason: describeAttempt(searchAttempt),
-    };
-  }
-
-  // Neither provider produced usable results.
+  const attempt = await searchSoldgraph(query, customerKey, isPro);
   return {
-    data: null,
-    via: null,
-    serpReason: describeAttempt(serpAttempt),
-    searchReason: describeAttempt(searchAttempt),
+    data: attempt.ok ? attempt.data : null,
+    via: attempt.ok ? "soldgraph" : null,
+    reason: describeAttempt(attempt),
   };
 }
 
-// True only when BOTH providers failed outright (neither returned a 2xx).
-// One ok-but-empty + one failure is treated as a real "no results" because
-// at least one provider confirmed the absence of sold listings. The
-// "skipped_searchapi_won" sentinel never appears in failure paths (SearchAPI
-// winning means we already returned data), but we exclude it defensively.
+// Provider failures must not masquerade as a completed empty search.
 const isCascadeTotalServiceFailure = (outcome: EbayCascadeOutcome): boolean =>
-  !outcome.serpReason.startsWith("ok_") &&
-  !outcome.searchReason.startsWith("ok_") &&
-  outcome.serpReason !== "skipped_searchapi_won";
+  !outcome.reason.startsWith("ok_");
 
 // P0-8 UX: when the cascade failure is specifically because the per-installation
 // monthly cap was hit (not a real provider outage), surface that as a
@@ -1318,7 +1029,7 @@ const isCascadeTotalServiceFailure = (outcome: EbayCascadeOutcome): boolean =>
 function detectBudgetCap(
   outcome: EbayCascadeOutcome,
 ): { provider: DisplayedProviderName } | null {
-  const reasons = [outcome.serpReason, outcome.searchReason];
+  const reasons = [outcome.reason];
   for (const r of reasons) {
     if (r.startsWith("budget_cap_")) {
       const name = r.slice("budget_cap_".length) as DisplayedProviderName;
@@ -1355,6 +1066,7 @@ function nextMonthResetIso(): string {
 // "Cannot read property 'toLocaleString' of undefined".
 function getDisplayedCap(provider: DisplayedProviderName): number {
   const envOverrides: Record<DisplayedProviderName, string | undefined> = {
+    soldgraph: process.env.PRO_CAP_SOLDGRAPH,
     searchapi: process.env.PRO_CAP_SEARCHAPI,
     serpapi: process.env.PRO_CAP_SERPAPI,
     scrapingdog: process.env.PRO_CAP_SCRAPINGDOG,
@@ -1363,6 +1075,7 @@ function getDisplayedCap(provider: DisplayedProviderName): number {
   // Defaults match server/provider-budget.ts so what the user sees in the
   // modal matches what the server actually enforces.
   const defaults: Record<DisplayedProviderName, number> = {
+    soldgraph: 100,
     searchapi: 1000,
     serpapi: 100,
     scrapingdog: 1000,
@@ -1404,6 +1117,7 @@ function buildEbayRateLimitPayload(provider: DisplayedProviderName) {
 }
 
 interface EbayParsedPayload {
+  provider: "soldgraph";
   avgSoldPrice: number;
   medianSoldPrice: number;
   lowPrice: number;
@@ -1431,7 +1145,7 @@ function parseEbayResults(data: EbayApiData): {
   const items = results
     .filter((r) => r.extracted_price && r.extracted_price > 0)
     .map((r, index) => ({
-      id: `ebay-sold-${index}`,
+      id: r.item_id || `ebay-sold-${index}`,
       title: r.title || "Unknown Item",
       price: r.extracted_price || 0,
       condition: r.condition,
@@ -1482,6 +1196,7 @@ function parseEbayResults(data: EbayApiData): {
   }
 
   const payload: EbayParsedPayload = {
+    provider: "soldgraph",
     avgSoldPrice,
     medianSoldPrice,
     lowPrice: prices.length > 0 ? Math.min(...prices) : 0,
@@ -2162,7 +1877,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         }
       }
 
-      const { searchQuery, broadSearch, listingTitles } = req.body;
+      const { searchQuery, broadSearch } = req.body;
       if (!searchQuery) {
         return res.status(400).json({ error: "Search query is required" });
       }
@@ -2173,33 +1888,15 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.status(400).json({ error: "Search query is required" });
       }
 
-      // SearchAPI is the primary provider and is required. SerpAPI is the
-      // optional fallback used only when SearchAPI fails outright or returns
-      // zero usable priced results (see `runEbayWaterfall` above).
-      const apiKey = process.env.SEARCHAPI_API_KEY;
-      if (!apiKey) {
+      // Soldgraph is the ONLY sales-data provider. Scan providers are separate.
+      if (!process.env.SOLDGRAPH_KEY) {
           return res
-            .status(500)
-            .json({ error: "Search API key not configured" });
+            .status(503)
+            .json({ error: "Sales data service is not configured" });
       }
-      const serpApiKey = process.env.SERPAPI_API_KEY;
 
-      const sanitizedListingTitles = Array.isArray(listingTitles)
-        ? (listingTitles as unknown[])
-            .filter((t): t is string => typeof t === "string")
-            .map((t) => t.replace(/\s+/g, " ").trim())
-            .filter((t) => t.length > 0 && t.length <= 200)
-            .slice(0, 5)
-        : [];
-
-      const aiCleaned = broadSearch
-        ? null
-        : await cleanQueryWithAI(
-            searchQuery,
-            sanitizedListingTitles,
-            deviceId,
-            isPro,
-          );
+      // Deterministic query cleanup: sales requests contact only Soldgraph.
+      const aiCleaned = null;
 
       const strictQuery = buildEbaySearchQuery(searchQuery, false, aiCleaned);
       const broadQuery = buildEbaySearchQuery(searchQuery, true, null);
@@ -2219,17 +1916,14 @@ export async function registerRoutes(app: Express): Promise<Server> {
         items: [],
       };
 
-      // SearchAPI-first waterfall: try SearchAPI; only fall back to SerpAPI
-      // when SearchAPI fails outright or returns zero usable priced results.
-      const initialOutcome = await runEbayWaterfall(
-        apiKey,
-        serpApiKey,
+      // Strict and broad searches use Soldgraph, without provider fallback.
+      const initialOutcome = await runSoldgraphSales(
         initialQuery,
         deviceId,
         isPro,
       );
       console.log(
-        `eBay sold search initial — via: ${initialOutcome.via ?? "none"} | serpapi: ${initialOutcome.serpReason} | searchapi: ${initialOutcome.searchReason}`,
+        `eBay sold search via Soldgraph: ${initialOutcome.reason}`,
       );
 
       if (initialOutcome.data) {
@@ -2245,7 +1939,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             !!broadSearch,
             parsed.items.length,
             parsed.avgSoldPrice,
-            `via_${initialOutcome.via} | serpapi: ${initialOutcome.serpReason} | searchapi: ${initialOutcome.searchReason}`,
+            `via_soldgraph | ${initialOutcome.reason}`,
           );
           // P0-7: count this against the free-tier lifetime quota the same
           // way /api/scan-with-lens does. Without this, free users can hit
@@ -2272,7 +1966,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         // P0-8 UX: don't disguise a cap hit as a service error. Surface a
         // structured rateLimit payload so a new-client build can render the
         // "you're out of scans this month" UX with a contact-support CTA.
-        const combinedReason = `budget_cap_hit | serpapi: ${initialOutcome.serpReason} | searchapi: ${initialOutcome.searchReason}`;
+        const combinedReason = `budget_cap_hit | soldgraph: ${initialOutcome.reason}`;
         console.warn(
           `eBay sold search budget cap hit (${initialBudgetCap.provider}) for device ${deviceId.slice(0, 12)}…`,
         );
@@ -2295,9 +1989,9 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       if (isCascadeTotalServiceFailure(initialOutcome)) {
-        const combinedReason = `serpapi: ${initialOutcome.serpReason} | searchapi: ${initialOutcome.searchReason}`;
+        const combinedReason = `soldgraph: ${initialOutcome.reason}`;
         console.error(
-          `eBay sold search both providers failed: ${combinedReason}`,
+          `eBay sold search provider failed: ${combinedReason}`,
         );
         logEbaySearchEvent(
           deviceId,
@@ -2321,7 +2015,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
           !!broadSearch,
           0,
           0,
-          `no_results | serpapi: ${initialOutcome.serpReason} | searchapi: ${initialOutcome.searchReason}`,
+          `no_results | soldgraph: ${initialOutcome.reason}`,
         );
         // P0-7: a real "no results" response still consumed paid provider
         // calls and used a free-tier search slot. Count it.
@@ -2333,20 +2027,17 @@ export async function registerRoutes(app: Express): Promise<Server> {
         return res.json({ ...emptyPayload, noResults: true });
       }
 
-      // Strict-zero path: auto-broaden via a second SearchAPI-first
-      // waterfall using the broadened query.
+      // Only a completed empty result can trigger a second Soldgraph search.
       console.log(
         `eBay sold search auto-broadening: "${strictQuery}" → "${broadQuery}"`,
       );
-      const broadOutcome = await runEbayWaterfall(
-        apiKey,
-        serpApiKey,
+      const broadOutcome = await runSoldgraphSales(
         broadQuery,
         deviceId,
         isPro,
       );
       console.log(
-        `eBay auto-broaden — via: ${broadOutcome.via ?? "none"} | serpapi: ${broadOutcome.serpReason} | searchapi: ${broadOutcome.searchReason}`,
+        `eBay auto-broaden via Soldgraph: ${broadOutcome.reason}`,
       );
 
       if (broadOutcome.data) {
@@ -2362,7 +2053,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
             true,
             parsed.items.length,
             parsed.avgSoldPrice,
-            `broadened_via_${broadOutcome.via} | serpapi: ${broadOutcome.serpReason} | searchapi: ${broadOutcome.searchReason}`,
+            `broadened_via_soldgraph | ${broadOutcome.reason}`,
           );
           // P0-7: see comment at the strict-results branch above.
           if (!isPro) {
@@ -2381,7 +2072,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       // Broaden also failed. Decide budget-cap vs noResults vs serviceError.
       const broadBudgetCap = detectBudgetCap(broadOutcome);
       if (broadBudgetCap) {
-        const combinedReason = `auto_broaden_budget_cap_hit | serpapi: ${broadOutcome.serpReason} | searchapi: ${broadOutcome.searchReason}`;
+        const combinedReason = `auto_broaden_budget_cap_hit | soldgraph: ${broadOutcome.reason}`;
         console.warn(
           `eBay auto-broaden budget cap hit (${broadBudgetCap.provider}) for device ${deviceId.slice(0, 12)}…`,
         );
@@ -2402,7 +2093,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
       }
 
       if (isCascadeTotalServiceFailure(broadOutcome)) {
-        const combinedReason = `auto_broaden_failed | serpapi: ${broadOutcome.serpReason} | searchapi: ${broadOutcome.searchReason}`;
+        const combinedReason = `auto_broaden_failed | soldgraph: ${broadOutcome.reason}`;
         console.warn(`eBay auto-broaden failed: ${combinedReason}`);
         logEbaySearchEvent(
           deviceId,
@@ -2423,7 +2114,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
         true,
         0,
         0,
-        `no_results_after_broaden | serpapi: ${broadOutcome.serpReason} | searchapi: ${broadOutcome.searchReason}`,
+        `no_results_after_broaden | soldgraph: ${broadOutcome.reason}`,
       );
       // P0-7: see comment at the strict-results branch above. Auto-broaden
       // ran, so this consumed up to 4 paid provider calls — definitely worth
