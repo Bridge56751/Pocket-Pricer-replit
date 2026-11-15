@@ -58,6 +58,7 @@ import {
   getScanButtonAllowanceText,
 } from "@/constants/scan-limits";
 import { authenticatedFetch } from "@/lib/installation-auth";
+import { recordSuccessfulReviewScan } from "@/lib/review-scan-count";
 
 type ScanScreenRouteProp = RouteProp<MainTabParamList, "Home">;
 
@@ -564,9 +565,17 @@ export default function ScanScreen() {
           })();
         }
 
-        if (newScanCount >= 3 && Platform.OS !== "web") {
+        if (Platform.OS !== "web") {
           (async () => {
             try {
+              const initialTotal = requestIsPro
+                ? (await getScansUsed()) + 1
+                : newScanCount;
+              const reviewScanCount = await recordSuccessfulReviewScan(
+                AsyncStorage,
+                initialTotal,
+              );
+              if (reviewScanCount < 3) return;
               const alreadyPrompted = await AsyncStorage.getItem(
                 "@pocket_pricer_rating_prompted",
               );
