@@ -3,14 +3,22 @@ import test from "node:test";
 
 import {
   FREE_SCAN_LIMIT,
-  hasReachedFreeScanLimit,
+  SERVER_FREE_SCAN_LIMIT,
+  hasReachedServerFreeScanLimit,
 } from "../shared/scan-limits";
 
-test("server allows the final free scan", () => {
-  assert.equal(hasReachedFreeScanLimit(FREE_SCAN_LIMIT - 1), false);
+test("backend stays at 10 until the 5-scan app release is live", () => {
+  assert.equal(SERVER_FREE_SCAN_LIMIT, 10);
+  assert.ok(SERVER_FREE_SCAN_LIMIT >= FREE_SCAN_LIMIT);
 });
 
-test("server blocks scan and sold-search requests at the shared limit", () => {
+test("backend does not block users on older app versions after 5 scans", () => {
+  for (const used of [5, 6, 9]) {
+    assert.equal(hasReachedServerFreeScanLimit(used), false);
+  }
+});
+
+test("backend blocks scan and sold-search requests at its limit", () => {
   const protectedEndpoints = [
     "/api/scan-with-lens",
     "/api/ebay-sold-search",
@@ -18,14 +26,14 @@ test("server blocks scan and sold-search requests at the shared limit", () => {
 
   for (const endpoint of protectedEndpoints) {
     assert.equal(
-      hasReachedFreeScanLimit(FREE_SCAN_LIMIT),
+      hasReachedServerFreeScanLimit(SERVER_FREE_SCAN_LIMIT),
       true,
-      `${endpoint} should block at the shared free scan limit`,
+      `${endpoint} should block at the backend free scan limit`,
     );
     assert.equal(
-      hasReachedFreeScanLimit(FREE_SCAN_LIMIT + 1),
+      hasReachedServerFreeScanLimit(SERVER_FREE_SCAN_LIMIT + 1),
       true,
-      `${endpoint} should remain blocked above the shared free scan limit`,
+      `${endpoint} should remain blocked above the backend limit`,
     );
   }
 });

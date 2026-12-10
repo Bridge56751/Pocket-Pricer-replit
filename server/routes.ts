@@ -23,7 +23,7 @@ import {
   isValidRevenueCatDeviceId,
   RevenueCatConfirmationRateLimiter,
 } from "./revenuecat-confirmation";
-import { hasReachedFreeScanLimit } from "../shared/scan-limits";
+import { hasReachedServerFreeScanLimit } from "../shared/scan-limits";
 import { createInstallationAuth } from "./installation-auth";
 import { createSupabaseInstallationAuthPersistence } from "./supabase-installation-auth";
 import { createDurableBootstrapReservation } from "./bootstrap-budget";
@@ -1418,7 +1418,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       if (!isPro) {
         const guestCount = await getGuestScanCount(deviceId);
-        if (hasReachedFreeScanLimit(guestCount)) {
+        if (hasReachedServerFreeScanLimit(guestCount)) {
           return res.status(403).json({
             error: "Free scan limit reached",
             limitReached: true,
@@ -1869,7 +1869,7 @@ export async function registerRoutes(app: Express): Promise<Server> {
 
       if (!isPro) {
         const guestCount = await getGuestScanCount(deviceId);
-        if (hasReachedFreeScanLimit(guestCount)) {
+        if (hasReachedServerFreeScanLimit(guestCount)) {
           return res.status(403).json({
             error: "Free scan limit reached",
             limitReached: true,
